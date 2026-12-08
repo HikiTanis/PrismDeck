@@ -50,6 +50,8 @@ The pipeline performs:
 
 Requires Windows x64, Node.js 24 (x64 with Zstd support), .NET SDK 8.x, Rust stable MSVC, and Microsoft C++ Build Tools.
 
+The Codex deletion integration test also requires the official Codex CLI. Windows CI uses `npm install --global @openai/codex@0.162.0` and exercises the CLI against temporary synthetic sessions.
+
 ## 3. Inspect release assets
 
 Confirm `release/v<version>/` contains:

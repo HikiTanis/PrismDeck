@@ -50,6 +50,8 @@ $version = (Get-Content .\VERSION -Raw).Trim()
 
 环境要求：Windows x64、Node.js 24（x64 且内置 Zstd）、.NET SDK 8.x、Rust stable MSVC、Microsoft C++ Build Tools。
 
+Codex 删除集成测试还需要官方 Codex CLI。Windows CI 通过 `npm install --global @openai/codex@0.162.0` 安装固定版本，并用临时生成的会话验证删除。
+
 ## 3. 核查发布资产
 
 确认 `release/v<version>/` 中包含：

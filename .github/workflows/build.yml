@@ -17,6 +17,12 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
+      - name: Install Codex CLI for deletion integration tests
+        shell: pwsh
+        run: |
+          npm install --global --no-audit --no-fund '@openai/codex@0.162.0'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm prefix --global >> $env:GITHUB_PATH
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x
