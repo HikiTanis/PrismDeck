@@ -293,7 +293,7 @@ function deleteSelected(home,r) {
     for(const f of p.files) moves.push({from:f.rel,to:dir+'/files/'+f.rel,hash:f.hash});
     write(dir+'/meta.json',JSON.stringify({ids:p.ids,sessions:p.sessions,files:p.files,index:p.snapshot,folder:p.folder,deleted:new Date().toISOString()}));
     dropIndex(home,db,p.ids,write);
-    return {clean:r.permanent?dir:undefined,message:r.permanent?'已永久删除 / Deleted permanently.':'已移入回收站 / Moved to trash.'};
+    return {clean:r.permanent?dir:undefined,affectedIds:p.ids,message:r.permanent?'已永久删除 / Deleted permanently.':'已移入回收站 / Moved to trash.'};
   });
 }
 function restoreTrash(home,batch) {
@@ -376,8 +376,9 @@ function execute(r) {
       case 'purge': {
         idsOf([r.id]);const dir=trash+'/'+r.id, dest=base+'/garbage/'+crypto.randomUUID();
         if(!exists(checked(home,dir+'/meta.json'))) throw Error('Trash entry no longer exists.');
+        const meta=JSON.parse(fs.readFileSync(checked(home,dir+'/meta.json'),'utf8'));
         mkdirFor(checked(home,dest));fs.renameSync(checked(home,dir),checked(home,dest));removeInternal(home,dest);
-        return {message:'已清空该项 / Trash item purged.'};
+        return {message:'已清空该项 / Trash item purged.',affectedIds:Array.isArray(meta.ids)?meta.ids:[]};
       }
       case 'repair': {
         const p=repairPlan(home);if(p.token!==r.token) throw Error('Repair scope changed.');
@@ -397,7 +398,7 @@ function execute(r) {
     }
   });
 }
-module.exports={execute,captureIndex,restoreIndex,sessionPaths,ensureOffline,snapshotSession,importSessions};
+module.exports={execute,captureIndex,restoreIndex,sessionPaths,ensureOffline,snapshotSession,importSessions,relations,descendants};
 if(require.main===module) {
   try { const req=JSON.parse(fs.readFileSync(0,'utf8')); process.stdout.write(JSON.stringify({ok:true,result:execute(req)})); }
   catch(e) {process.stdout.write(JSON.stringify({ok:false,error:e.message}));process.exitCode=1;}

@@ -34,7 +34,6 @@ import {
 } from "./unifiedVault";
 import {
   formatBytes,
-  formatTokens,
   providers,
   providerColors,
   providerNames,
@@ -108,9 +107,11 @@ const defaultSearchStatus: SearchIndexStatus = {
 
 function LiveStatusButton({
   snapshot,
+  lang,
   onClick,
 }: {
   snapshot: TelemetrySnapshot | null;
+  lang: Language;
   onClick: () => void;
 }) {
   const live = useContext(CurrentLive) ?? snapshot?.live;
@@ -130,9 +131,7 @@ function LiveStatusButton({
           ? speed + " tok/s"
           : live.active || !snapshot
             ? "— tok/s"
-            : formatTokens(
-                snapshot.totalInputTokens + snapshot.totalOutputTokens,
-              )}
+            : lang === "zh" ? "空闲" : "Idle"}
       </span>
     </button>
   );
@@ -229,6 +228,16 @@ export default function App({
     defaultPrivacySettings,
   );
   const [privacySource, setPrivacySource] = useState<Gateway | null>(null);
+  const [nativeFrameless, setNativeFrameless] = useState(false);
+  useEffect(() => {
+    if (!isTauri() || !navigator.userAgent.includes("Windows")) return;
+    let active = true;
+    // Demo settings and the actual desktop window can have different frames.
+    void getCurrentWindow().isDecorated().then((decorated) => {
+      if (active) setNativeFrameless(!decorated);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [privacy.framelessTitlebar, privacySource]);
   const [searchStatus, setSearchStatus] =
     useState<SearchIndexStatus>(defaultSearchStatus);
   const [orbActive, setOrbActive] = useState(true);
@@ -406,11 +415,21 @@ export default function App({
         }
       },
     );
+    const offWidgets = onNativeEvent<{ orb: boolean; popover: boolean }>(
+      "prism://widgets-changed",
+      (payload) => {
+        if (alive && payload) {
+          setOrbActive(Boolean(payload.orb));
+          setPopoverActive(Boolean(payload.popover));
+        }
+      },
+    );
     return () => {
       alive = false;
       offFocus();
       offLatest();
       offNavigate();
+      offWidgets();
     };
   }, [api, demo, loadTelemetry]);
 
@@ -906,7 +925,7 @@ export default function App({
     }
   }
 
-  const frameless = Boolean(privacy.framelessTitlebar);
+  const frameless = isTauri() ? nativeFrameless : Boolean(privacy.framelessTitlebar);
   const pageTitleMap: Record<Page, [string, string]> = {
     cockpit: ["实时驾驶舱", "Cockpit"],
     history: ["用量历史", "History"],
@@ -928,42 +947,30 @@ export default function App({
   return (
     <LiveProvider api={api}>
       <div className={`app prism-app ${frameless ? "frameless-win" : ""}`}>
-        {/* Slim Liquid Glass Top Bar (3 Clean Focal Groups + Optional Frameless Caption Controls) */}
         <header
           className="titlebar glass-chrome"
           data-tauri-drag-region={frameless ? "" : undefined}
-          onDoubleClick={(e) => {
-            if (!frameless || !isTauri()) return;
-            if ((e.target as HTMLElement).closest("button, input, a, kbd")) return;
-            void getCurrentWindow().toggleMaximize();
-          }}
         >
           <div
             className="brand-cluster"
-            data-tauri-drag-region={frameless ? "" : undefined}
+            data-tauri-drag-region={frameless ? "deep" : undefined}
           >
-            <span className="prism-mark">
-              <Icon name="prism" />
-            </span>
-            <div className="brand-copy">
-              <strong>PrismDeck</strong>
-              <small>{t("AI Agent 控制中心", "AI Agent Cockpit")}</small>
-            </div>
+            <img className="prism-mark" src="/prismdeck-mark.png" alt="" draggable={false} />
+            <strong>PrismDeck</strong>
           </div>
 
           <button
             type="button"
             className="global-search-trigger"
+            title={privacy.contentIndexEnabled
+              ? t("跨来源搜索对话", "Search conversations across sources")
+              : t("全文索引已关闭，点击配置", "Full-text indexing is off. Open search settings.")}
+            aria-label={t("全文检索", "Full-text search")}
             onClick={() => setPage("search")}
           >
             <Icon name="search" />
             <span>
-              {privacy.contentIndexEnabled
-                ? t("跨 Harness 全文搜索…", "Search across harnesses…")
-                : t(
-                    "全文检索（隐私默认关闭，点击配置）",
-                    "Full-text search (opt-in)",
-                  )}
+              {privacy.contentIndexEnabled ? t("搜索对话", "Search conversations") : t("配置全文检索", "Set up search")}
             </span>
             <kbd>Ctrl+K</kbd>
           </button>
@@ -974,6 +981,7 @@ export default function App({
           />
 
           <LiveStatusButton
+            lang={lang}
             snapshot={telemetry}
             onClick={() => setPage("cockpit")}
           />
@@ -1035,34 +1043,58 @@ export default function App({
             >
               {t("数据目录", "Data folder")}
             </Button>
-            <Button
-              variant="text"
-              disabled={busy || demo}
-              onClick={() =>
-                setCommand({
-                  action: "repair",
-                  ids: [],
-                  provider:
-                    opsProvider === "dsh" ? "codex" : opsProvider,
-                })
-              }
-            >
-              {t("检查修复", "Repair")}
-            </Button>
-            <Button
-              variant="text"
-              disabled={busy || demo}
-              onClick={() =>
-                setCommand({
-                  action: "recover",
-                  ids: [],
-                  provider:
-                    opsProvider === "codex" ? "antigravity" : opsProvider,
-                })
-              }
-            >
-              {t("中断恢复", "Recover")}
-            </Button>
+            {(() => {
+              const maintProv =
+                sourceFilter !== "all" ? sourceFilter : opsProvider;
+              const canRepair =
+                maintProv === "codex" || maintProv === "antigravity";
+              const canRecover =
+                maintProv === "antigravity" || maintProv === "dsh";
+              return (
+                <>
+                  {canRepair && (
+                    <Button
+                      variant="text"
+                      disabled={busy || demo}
+                      title={`${providerNames[maintProv]} · ${t("检查修复", "Repair")}`}
+                      onClick={() =>
+                        setCommand({
+                          action: "repair",
+                          ids: [],
+                          provider: maintProv,
+                        })
+                      }
+                    >
+                      {t("检查修复", "Repair")}
+                    </Button>
+                  )}
+                  {canRecover && (
+                    <Button
+                      variant="text"
+                      disabled={busy || demo}
+                      title={`${providerNames[maintProv]} · ${t("中断恢复", "Recover")}`}
+                      onClick={() =>
+                        setCommand({
+                          action: "recover",
+                          ids: [],
+                          provider: maintProv,
+                        })
+                      }
+                    >
+                      {t("中断恢复", "Recover")}
+                    </Button>
+                  )}
+                  {!canRepair && !canRecover && (
+                    <span className="menu-caption">
+                      {t(
+                        `${providerNames[maintProv]} 无需修复或中断恢复`,
+                        `${providerNames[maintProv]} requires no separate repair/recovery`,
+                      )}
+                    </span>
+                  )}
+                </>
+              );
+            })()}
             <Button
               variant="text"
               onClick={() => {
@@ -1370,7 +1402,11 @@ export default function App({
             )}
 
             {page === "history" && (
-              <UsageHistoryView lang={lang} gateway={api} />
+              <UsageHistoryView
+                lang={lang}
+                gateway={api}
+                onPricesChanged={() => void loadTelemetry(true)}
+              />
             )}
 
             {page === "search" && (

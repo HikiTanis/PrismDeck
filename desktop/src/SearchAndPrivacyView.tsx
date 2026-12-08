@@ -124,10 +124,18 @@ export function SearchView({
                 .then((st) => {
                   onIndexStatusChange(st);
                   setIndexRevision((value) => value + 1);
+                  const extraZh =
+                    (st.failedSessions || st.titleOnlySessions)
+                      ? `（其中读取失败 ${st.failedSessions ?? 0} 条，仅标题索引 ${st.titleOnlySessions ?? 0} 条，可重试重建）`
+                      : "";
+                  const extraEn =
+                    (st.failedSessions || st.titleOnlySessions)
+                      ? ` (${st.failedSessions ?? 0} failed, ${st.titleOnlySessions ?? 0} title-only; retry Rebuild to re-scan)`
+                      : "";
                   setNotice(
                     t(
-                      `索引构建完成：已索引 ${st.indexedSessions} 条会话`,
-                      `Indexed ${st.indexedSessions} sessions`,
+                      `索引构建完成：已索引 ${st.indexedSessions} 条会话${extraZh}`,
+                      `Indexed ${st.indexedSessions} sessions${extraEn}`,
                     ),
                   );
                 })
@@ -173,6 +181,18 @@ export function SearchView({
             {t("排除项目", "Excluded Projects")}:{" "}
             <strong>{settings.excludedProjects.length}</strong>
           </span>
+          {(indexStatus.failedSessions ?? 0) > 0 && (
+            <span className="delta-neg">
+              {t("正文读取失败", "Body read failed")}:{" "}
+              <strong>{indexStatus.failedSessions}</strong>
+            </span>
+          )}
+          {(indexStatus.titleOnlySessions ?? 0) > 0 && (
+            <span className="muted">
+              {t("仅标题索引", "Title-only")}:{" "}
+              <strong>{indexStatus.titleOnlySessions}</strong>
+            </span>
+          )}
           {notice && <span className="accent-text">{notice}</span>}
         </div>
 
@@ -477,12 +497,12 @@ export function SettingsAndPrivacyView({
         <div className="setting-row">
           <div>
             <strong>
-              {t("Windows 一体化无边框标题栏（实验性）", "Windows Integrated Frameless Titlebar (Experimental)")}
+              {t("Windows 一体化标题栏", "Integrated Windows title bar")}
             </strong>
             <small className="muted">
               {t(
-                "默认关闭以完整保留 Windows 11 原生贴靠布局（Snap Layout）；开启后隐藏系统标题栏并启用一体化玻璃拖曳栏与操作保护关闭钮（macOS 始终保留原生红黄绿按钮）。",
-                "Off by default to keep native Windows 11 Snap Layouts; when enabled, integrates titlebar drag & protected close button (macOS keeps native traffic lights).",
+                "将窗口按钮放进工具栏，拖动空白处可移动窗口。关闭后使用系统标题栏，可悬停最大化按钮选择贴靠布局。",
+                "Put window controls in the toolbar and drag empty space to move the window. Turn off to use the system title bar with Snap Layouts on hover.",
               )}
             </small>
           </div>
@@ -769,9 +789,7 @@ export function SettingsAndPrivacyView({
       {/* About & Legacy Upgrade Notice */}
       <div className="panel-card about-card">
         <div className="about-head">
-          <span className="prism-mark">
-            <Icon name="prism" />
-          </span>
+          <img className="prism-mark" src="/prismdeck-mark.png" alt="" draggable={false} />
           <div>
             <h2>PrismDeck</h2>
             <small className="muted">

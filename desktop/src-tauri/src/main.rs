@@ -18,6 +18,11 @@ use tauri::{Emitter, Manager};
 mod codex_log;
 mod dsh_log;
 mod harnesses;
+mod gemini_projects;
+mod project_paths;
+mod pricing;
+mod antigravity_models;
+mod reference_prices;
 mod history;
 mod local_archive;
 mod local_live;
@@ -55,7 +60,7 @@ struct RuntimeSettings {
 
 struct Reports {
     files: Mutex<telemetry::FileSummaryCache>,
-    history_files: Mutex<history::HistoryFileCache>,
+    history_files: Arc<Mutex<history::HistoryFileCache>>,
     snapshot: report_cache::ReportCache<(), telemetry::TelemetrySnapshot>,
     history:
         report_cache::ReportCache<(chrono::NaiveDate, String, String), history::UsageHistoryReport>,
@@ -65,9 +70,11 @@ impl Default for Reports {
     fn default() -> Self {
         Self {
             files: Mutex::default(),
-            history_files: Mutex::default(),
+            history_files: Arc::new(Mutex::new(history::HistoryFileCache::with_disk(
+                search_index::app_data_root().join("usage-history.sqlite"),
+            ))),
             snapshot: report_cache::ReportCache::new(1, Duration::from_secs(30)),
-            history: report_cache::ReportCache::new(6, Duration::from_secs(60)),
+            history: report_cache::ReportCache::new(6, Duration::from_secs(12)),
         }
     }
 }
@@ -92,7 +99,7 @@ impl AppRuntimeState {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 enum Operation {
     Backup,
@@ -113,7 +120,7 @@ enum Operation {
     Repair,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OperationRequest {
     action: Operation,
@@ -132,6 +139,8 @@ struct OperationRequest {
     project_mode: Option<String>,
     #[serde(default)]
     include_files: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    include_descendants: Option<bool>,
     #[serde(default)]
     map: bool,
     #[serde(default)]
@@ -328,6 +337,240 @@ fn execute_payload(
     Ok(response["result"].clone())
 }
 
+const ALL_PROVIDER_IDS: &[&str] = &[
+    "codex",
+    "dsh",
+    "antigravity",
+    "opencode",
+    "claude-code",
+    "gemini-cli",
+];
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExternalProjectRef {
+    provider: String,
+    count: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CrossProviderProjectCheck {
+    external_refs: Vec<ExternalProjectRef>,
+    unknown_providers: Vec<String>,
+    total_external: usize,
+}
+
+impl CrossProviderProjectCheck {
+    fn is_blocked(&self) -> bool {
+        self.total_external > 0 || !self.unknown_providers.is_empty()
+    }
+
+    fn block_message(&self, lang: &str) -> String {
+        let mut parts = Vec::new();
+        if self.total_external > 0 {
+            let detail = self
+                .external_refs
+                .iter()
+                .map(|r| format!("{} ({})", r.provider, r.count))
+                .collect::<Vec<_>>()
+                .join("、");
+            if lang == "en" {
+                parts.push(format!(
+                    "Other sources still reference this folder or a nested folder: {detail} ({} conversations total).",
+                    self.total_external
+                ));
+            } else {
+                parts.push(format!(
+                    "其他来源仍有对话引用此目录或其父/子目录：{detail}（共 {} 条）。",
+                    self.total_external
+                ));
+            }
+        }
+        if !self.unknown_providers.is_empty() {
+            let detail = self.unknown_providers.join("、");
+            if lang == "en" {
+                parts.push(format!(
+                    "Incomplete index in other source(s) ({detail}); cross-source folder references could not be verified."
+                ));
+            } else {
+                parts.push(format!(
+                    "以下来源索引不完整，无法核实是否引用此目录：{detail}。"
+                ));
+            }
+        }
+        if lang == "en" {
+            parts.push("Project folder deletion is blocked. Set project folders to Keep if you only want to delete conversations.".into());
+        } else {
+            parts.push("已阻止删除项目目录；如需仅删除对话，请将关联项目目录选项改为「保留」。".into());
+        }
+        parts.join(" ")
+    }
+}
+
+fn is_benign_absent_warning(warning: &str) -> bool {
+    warning.contains("未找到")
+        || warning.contains("未发现")
+        || warning.to_ascii_lowercase().contains("not found")
+}
+
+/// Checks ALL OTHER configured harnesses for sessions referencing any target folder or its nested/parent folders.
+fn check_cross_provider_project_references(
+    target_provider: &str,
+    target_paths: &[String],
+    custom_homes: &HashMap<String, String>,
+) -> CrossProviderProjectCheck {
+    let mut report = CrossProviderProjectCheck::default();
+    if target_paths.is_empty() {
+        return report;
+    }
+    let targets: Vec<_> = target_paths.iter().filter(|p| !p.trim().is_empty())
+        .map(|p| project_paths::Directory::resolve(p.as_ref())).collect();
+    let mut matches = HashMap::new();
+    let mut overlaps = |raw: &str| {
+        !raw.trim().is_empty() && *matches.entry(raw.to_owned()).or_insert_with(|| {
+            let dir = project_paths::Directory::resolve(raw.as_ref());
+            targets.iter().any(|target| target.overlaps(&dir))
+        })
+    };
+    for &prov in ALL_PROVIDER_IDS {
+        if prov == target_provider {
+            continue;
+        }
+        let custom = custom_homes.get(prov).filter(|s| !s.trim().is_empty());
+        let home = custom
+            .map(PathBuf::from)
+            .unwrap_or_else(|| harnesses::default_home_for(prov));
+        if !home.exists() {
+            if custom.is_some() {
+                report.unknown_providers.push(prov.to_string());
+            }
+            continue;
+        }
+        let home_str = home.to_string_lossy().into_owned();
+        match harnesses::read_native_catalog(prov, Some(&home_str), "zh") {
+            Ok(cat) => {
+                if cat.warnings.iter().any(|w| !is_benign_absent_warning(w)) {
+                    report.unknown_providers.push(prov.to_string());
+                }
+                let mut count = 0usize;
+                for proj in &cat.projects {
+                    let proj_matches = overlaps(&proj.path);
+                    for sess in &proj.sessions {
+                        let root_matches = sess
+                            .workspace_roots
+                            .iter()
+                            .any(|r| overlaps(r));
+                        if proj_matches || root_matches {
+                            count += 1;
+                        }
+                    }
+                }
+                if count > 0 {
+                    report.total_external += count;
+                    report.external_refs.push(ExternalProjectRef {
+                        provider: prov.to_string(),
+                        count,
+                    });
+                }
+            }
+            Err(_) => {
+                report.unknown_providers.push(prov.to_string());
+            }
+        }
+    }
+    report
+}
+
+fn collect_deleted_ids(result: &serde_json::Value, request: &OperationRequest) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(arr) = result.get("affectedIds").and_then(|v| v.as_array()) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                if !s.is_empty() && seen.insert(s.to_string()) {
+                    ids.push(s.to_string());
+                }
+            }
+        }
+    }
+    if let Some(req_ids) = &request.ids {
+        for s in req_ids {
+            if !s.is_empty() && seen.insert(s.clone()) {
+                ids.push(s.clone());
+            }
+        }
+    }
+    if let Some(single) = &request.id {
+        if !single.is_empty() && seen.insert(single.clone()) {
+            ids.push(single.clone());
+        }
+    }
+    ids
+}
+
+fn purge_index_and_annotate(
+    result: &mut serde_json::Value,
+    db_path: &std::path::Path,
+    provider: &str,
+    ids: &[String],
+    lang: &str,
+) {
+    if ids.is_empty() {
+        return;
+    }
+    if let Err(err) = search_index::purge_sessions(db_path, provider, ids) {
+        let warning = if lang == "en" {
+            format!("Conversations were deleted, but removing them from the full-text search index failed ({err}). Rebuild or clear the index in Search to retry.")
+        } else {
+            format!("对话已删除，但清理全文索引失败（{err}）。请前往「全文检索」页重试重建或清空索引。")
+        };
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("indexPurgeWarning".into(), serde_json::json!(warning));
+            let next_msg = match obj.get("message").and_then(|m| m.as_str()) {
+                Some(prev) if !prev.is_empty() => format!("{prev}\n{warning}"),
+                _ => warning,
+            };
+            obj.insert("message".into(), serde_json::json!(next_msg));
+        }
+    }
+}
+
+fn annotate_cross_provider_plan(
+    result: &mut serde_json::Value,
+    report: &CrossProviderProjectCheck,
+    lang: &str,
+) {
+    if let Some(obj) = result.as_object_mut() {
+        let own_remaining = obj.get("remaining").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        obj.insert(
+            "remaining".into(),
+            serde_json::json!(own_remaining + report.total_external),
+        );
+        obj.insert(
+            "externalRemaining".into(),
+            serde_json::json!(report.total_external),
+        );
+        obj.insert(
+            "externalRefs".into(),
+            serde_json::json!(report.external_refs),
+        );
+        obj.insert(
+            "unknownProviders".into(),
+            serde_json::json!(report.unknown_providers),
+        );
+        obj.insert(
+            "projectBlocked".into(),
+            serde_json::json!(report.is_blocked()),
+        );
+        if report.is_blocked() {
+            obj.insert(
+                "projectBlockReason".into(),
+                serde_json::json!(report.block_message(lang)),
+            );
+        }
+    }
+}
+
 #[tauri::command]
 async fn run_operation(
     app: tauri::AppHandle,
@@ -381,7 +624,7 @@ async fn run_operation(
         let result = tauri::async_runtime::spawn_blocking(move || {
             let _guard = guard;
             let provider = request.provider.as_str();
-            let result = if export {
+            let mut result = if export {
                 native_export::export(&request).map_err(|e| e.to_string())?
             } else if import {
                 native_export::import(&request).map_err(|e| e.to_string())?
@@ -408,10 +651,15 @@ async fn run_operation(
                 )?;
                 serde_json::json!({"count":ids.len()})
             };
-            if matches!(request.action, Operation::Delete) {
-                let ids: Vec<String> = serde_json::from_value(result["affectedIds"].clone())
-                    .map_err(|e| e.to_string())?;
-                search_index::purge_sessions(&search_index::index_db_path(), provider, &ids)?;
+            if matches!(request.action, Operation::Delete | Operation::Purge) {
+                let ids = collect_deleted_ids(&result, &request);
+                purge_index_and_annotate(
+                    &mut result,
+                    &search_index::index_db_path(),
+                    provider,
+                    &ids,
+                    &request.language,
+                );
             }
             Ok::<_, String>(result)
         })
@@ -427,15 +675,16 @@ async fn run_operation(
     if !request.provider.uses_legacy_windows_bridge() {
         return Err(format!("{} 尚未接入此操作", request.provider.as_str()));
     }
-    let purge_target = matches!(request.action, Operation::Delete | Operation::Purge).then(|| {
-        let mut ids = request.ids.clone().unwrap_or_default();
-        if let Some(single) = &request.id {
-            if !single.is_empty() && !ids.contains(single) {
-                ids.push(single.clone());
-            }
-        }
-        (request.provider.as_str().to_string(), ids)
-    });
+    let custom_homes = app
+        .state::<AppRuntimeState>()
+        .custom_homes
+        .lock()
+        .map(|h| h.clone())
+        .unwrap_or_default();
+    let project_active = request
+        .project_mode
+        .as_deref()
+        .is_some_and(|m| !m.is_empty() && m != "none");
     let changes_sessions = matches!(
         request.action,
         Operation::Import
@@ -460,10 +709,101 @@ async fn run_operation(
     let guard = OperationGuard;
     let res = tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
-        let result = execute_payload(engine, payload, true)?;
-        if let Some((provider_id, ids)) = purge_target {
-            let _ =
-                search_index::purge_sessions(&search_index::index_db_path(), &provider_id, &ids);
+        let provider = request.provider.as_str();
+        // Pre-execution cross-source verification BEFORE allowing ANY project folder deletion!
+        if matches!(request.action, Operation::Delete) && project_active {
+            let mut plan_req = request.clone();
+            plan_req.action = Operation::PlanDelete;
+            plan_req.token = None;
+            plan_req.project_confirmation = None;
+            let plan_payload = serde_json::to_vec(&plan_req).map_err(|e| e.to_string())?;
+            let plan_res = execute_payload(engine.clone(), plan_payload, true)?;
+            let target_paths: Vec<String> = plan_res
+                .get("paths")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let check = check_cross_provider_project_references(provider, &target_paths, &custom_homes);
+            if check.is_blocked() {
+                return Err(check.block_message(&request.language));
+            }
+        } else if matches!(request.action, Operation::TrashProject) && project_active {
+            let target_paths = if request.provider == Provider::Antigravity {
+                let mut plan_req = request.clone();
+                plan_req.action = Operation::PlanTrashProject;
+                plan_req.token = None;
+                plan_req.project_confirmation = None;
+                let plan_payload = serde_json::to_vec(&plan_req).map_err(|e| e.to_string())?;
+                let plan_res = execute_payload(engine.clone(), plan_payload, true)?;
+                plan_res
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| vec![s.to_string()])
+                    .unwrap_or_default()
+            } else {
+                let mut trash_req = request.clone();
+                trash_req.action = Operation::Trash;
+                trash_req.id = None;
+                trash_req.project_mode = None;
+                trash_req.project_confirmation = None;
+                let trash_payload = serde_json::to_vec(&trash_req).map_err(|e| e.to_string())?;
+                let trash_res = execute_payload(engine.clone(), trash_payload, true)?;
+                trash_res
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .and_then(|items| {
+                        items.iter().find(|it| {
+                            it.get("id").and_then(|v| v.as_str()) == request.id.as_deref()
+                        })
+                    })
+                    .and_then(|it| it.get("path").and_then(|v| v.as_str()))
+                    .filter(|s| !s.is_empty())
+                    .map(|s| vec![s.to_string()])
+                    .unwrap_or_default()
+            };
+            let check = check_cross_provider_project_references(provider, &target_paths, &custom_homes);
+            if check.is_blocked() {
+                return Err(check.block_message(&request.language));
+            }
+        }
+
+        let mut result = execute_payload(engine, payload, true)?;
+
+        if matches!(request.action, Operation::PlanDelete) && project_active {
+            let target_paths: Vec<String> = result
+                .get("paths")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let check = check_cross_provider_project_references(provider, &target_paths, &custom_homes);
+            annotate_cross_provider_plan(&mut result, &check, &request.language);
+        } else if matches!(request.action, Operation::PlanTrashProject) {
+            let target_paths: Vec<String> = result
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| vec![s.to_string()])
+                .unwrap_or_default();
+            let check = check_cross_provider_project_references(provider, &target_paths, &custom_homes);
+            annotate_cross_provider_plan(&mut result, &check, &request.language);
+        } else if matches!(request.action, Operation::Delete | Operation::Purge) {
+            let ids = collect_deleted_ids(&result, &request);
+            purge_index_and_annotate(
+                &mut result,
+                &search_index::index_db_path(),
+                provider,
+                &ids,
+                &request.language,
+            );
         }
         Ok::<_, String>(result)
     })
@@ -586,6 +926,7 @@ async fn get_telemetry_snapshot(
         .clone();
     let worker_reports = reports.clone();
     let snapshot = tauri::async_runtime::spawn_blocking(move || {
+        let prices = reference_prices::load(&reference_prices::local_path())?;
         worker_reports.snapshot.get_or_build(
             (),
             requested_at,
@@ -595,6 +936,7 @@ async fn get_telemetry_snapshot(
                     .files
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                files.set_reference_prices(prices);
                 telemetry::build_cached_telemetry_snapshot(
                     &custom_homes,
                     Some(&settings.claude_statusline_path),
@@ -622,6 +964,14 @@ async fn get_live_state(
         .lock()
         .map_err(|_| "State lock poisoned")?
         .clone())
+}
+
+#[tauri::command]
+fn save_reference_price(state: tauri::State<'_, AppRuntimeState>, model: String, price: Option<reference_prices::ReferencePrice>) -> Result<(), String> {
+    let mut settings = state.settings.lock().map_err(|_| "State lock poisoned")?;
+    reference_prices::save(&reference_prices::local_path(), &model, price)?;
+    settings.reports = Arc::new(Reports { history_files: settings.reports.history_files.clone(), ..Reports::default() });
+    Ok(())
 }
 
 #[tauri::command]
@@ -654,6 +1004,7 @@ async fn get_usage_history(
     }
     let worker_reports = reports.clone();
     let report = tauri::async_runtime::spawn_blocking(move || {
+        let prices = reference_prices::load(&reference_prices::local_path())?;
         let key = (Local::now().date_naive(), rk.clone(), pf.clone());
         worker_reports
             .history
@@ -664,6 +1015,7 @@ async fn get_usage_history(
                     .history_files
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
+                files.reference_prices = prices;
                 history::build_usage_history(&custom_homes, &rk, &pf, sessions, &mut files)
             })
     })
@@ -711,12 +1063,13 @@ async fn get_session_telemetry(
         .map_err(|_| "State lock poisoned")?
         .clone();
     let detail = tauri::async_runtime::spawn_blocking(move || {
+        let prices = reference_prices::load(&reference_prices::local_path())?;
         telemetry::get_session_telemetry_detail(
             &provider,
             &session_id,
             session_path.as_deref(),
             &custom_homes,
-        )
+        ).map(|d| d.with_reference_prices(&prices))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -889,6 +1242,11 @@ async fn toggle_popover(app: tauri::AppHandle) -> Result<bool, String> {
 }
 
 #[tauri::command]
+async fn start_widget_drag(window: tauri::WebviewWindow) -> Result<(), String> {
+    window_shell::start_widget_drag(window)
+}
+
+#[tauri::command]
 async fn get_popover_pinned(state: tauri::State<'_, AppRuntimeState>) -> Result<bool, String> {
     Ok(state.popover_pinned.load(Ordering::SeqCst))
 }
@@ -1037,14 +1395,103 @@ impl LiveInputs {
             self.local = Some(sample);
         }
         let local = self.local.as_ref().filter(|s| s.active);
-        let mut current = match local {
-            Some(s)
-                if !self.sse.active
-                    || (s.provider != "opencode" && s.updated_at_ms > self.sse.updated_at_ms) =>
-            {
-                s.clone()
+        let sse = self.sse.active.then_some(&self.sse);
+
+        let mut current = match (local, sse) {
+            (Some(loc), Some(s)) => {
+                // Merge per session ID: only override local OpenCode entries for the exact session IDs
+                // currently reported by SSE, so concurrent OpenCode sessions (or Codex + OpenCode) never drop or double-count!
+                let mut merged = if loc.provider != "opencode"
+                    && loc.output_tok_per_sec.unwrap_or(0.0) >= s.output_tok_per_sec.unwrap_or(0.0)
+                {
+                    loc.clone()
+                } else {
+                    s.clone()
+                };
+
+                // Collect exact OpenCode session keys owned by SSE.
+                let mut sse_keys = std::collections::HashSet::<String>::new();
+                for k in s.agent_rates.keys() {
+                    sse_keys.insert(k.clone());
+                }
+                if let Some(sid) = &s.session_id {
+                    sse_keys.insert(format!("opencode:{sid}"));
+                }
+
+                let mut rates = loc.agent_rates.clone();
+                let mut overlapped_rate = 0.0f64;
+                let mut overlapped_sessions = 0usize;
+                for k in &sse_keys {
+                    if let Some(prev) = rates.remove(k) {
+                        overlapped_rate += prev;
+                        overlapped_sessions += 1;
+                    }
+                }
+                if overlapped_sessions == 0
+                    && loc.provider == "opencode"
+                    && loc
+                        .session_id
+                        .as_ref()
+                        .is_some_and(|sid| sse_keys.contains(&format!("opencode:{sid}")))
+                {
+                    overlapped_sessions = 1;
+                }
+
+                // Insert all SSE per-session rates (preserving multi-session SSE map!).
+                for (k, v) in &s.agent_rates {
+                    if *v > 0.0 {
+                        rates.insert(k.clone(), *v);
+                    }
+                }
+                if s.agent_rates.is_empty() {
+                    if let (Some(sid), Some(sr)) = (&s.session_id, s.output_tok_per_sec) {
+                        if sr > 0.0 {
+                            rates.insert(format!("opencode:{sid}"), sr);
+                        }
+                    }
+                }
+
+                let loc_residual = (loc.output_tok_per_sec.unwrap_or(0.0) - overlapped_rate).max(0.0);
+                let sse_total = s.output_tok_per_sec.unwrap_or(0.0);
+                let combined_rate = loc_residual + sse_total;
+                merged.output_tok_per_sec = if combined_rate >= 0.05 {
+                    Some((combined_rate * 10.0).round() / 10.0)
+                } else {
+                    loc.output_tok_per_sec.or(s.output_tok_per_sec)
+                };
+
+                let loc_gen_adj = loc.generating_count.saturating_sub(overlapped_sessions);
+                let sse_gen = if s.generating_count > 0 || s.tool_count > 0 {
+                    s.generating_count
+                } else {
+                    usize::from(s.active_tool.is_none())
+                };
+                let sse_tool = if s.generating_count > 0 || s.tool_count > 0 {
+                    s.tool_count
+                } else {
+                    usize::from(s.active_tool.is_some())
+                };
+                merged.generating_count = (loc_gen_adj + sse_gen).max(rates.len());
+                merged.tool_count = loc.tool_count + sse_tool;
+                merged.agent_rates = rates;
+                merged.updated_at_ms = loc.updated_at_ms.max(s.updated_at_ms);
+                merged
             }
-            _ => self.sse.clone(),
+            (Some(loc), None) => loc.clone(),
+            (None, Some(s)) => {
+                let mut out = s.clone();
+                if out.generating_count == 0 && out.tool_count == 0 {
+                    out.generating_count = usize::from(out.active_tool.is_none());
+                    out.tool_count = usize::from(out.active_tool.is_some());
+                }
+                if let (Some(sid), Some(sr)) = (&out.session_id, out.output_tok_per_sec) {
+                    if sr > 0.0 {
+                        out.agent_rates.insert(format!("opencode:{sid}"), sr);
+                    }
+                }
+                out
+            }
+            (None, None) => self.sse.clone(),
         };
         current.sse_url.clone_from(&self.sse.sse_url);
         current.sse_connected = self.sse.sse_connected;
@@ -1082,9 +1529,17 @@ fn record_live_sample(
     now: chrono::DateTime<Local>,
 ) -> Option<history::LiveTickPoint> {
     let at = now.timestamp_millis();
-    let generating = usize::from(live.active && live.active_tool.is_none());
-    let tooling = usize::from(live.active && live.active_tool.is_some());
-    let speed = if generating > 0 {
+    let (generating, tooling) = if !live.active {
+        (0, 0)
+    } else if live.generating_count > 0 || live.tool_count > 0 {
+        (live.generating_count, live.tool_count)
+    } else {
+        (
+            usize::from(live.active_tool.is_none()),
+            usize::from(live.active_tool.is_some()),
+        )
+    };
+    let speed = if live.active && (generating > 0 || (tooling == 0 && live.active_tool.is_none())) {
         live.output_tok_per_sec
     } else {
         None
@@ -1095,7 +1550,7 @@ fn record_live_sample(
             if generating == last.generating_count
                 && tooling == last.tool_count
                 && speed.is_some() == last.tok_per_sec.is_some()
-                && (!live.active || (0..2000).contains(&(at - last.timestamp_ms))) =>
+                && (!live.active || (0..1000).contains(&(at - last.timestamp_ms))) =>
         {
             return None
         }
@@ -1108,7 +1563,7 @@ fn record_live_sample(
         generating_count: generating,
         tool_count: tooling,
     };
-    if series.len() == 160 {
+    if series.len() == 300 {
         series.pop_front();
     }
     series.push_back(sample.clone());
@@ -1155,6 +1610,9 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             if let Some(main_win) = app.get_webview_window("main") {
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    main_win.set_icon(icon)?;
+                }
                 window_shell::apply_window_material(&main_win, "liquid", None);
             }
             if initial_settings.frameless_titlebar {
@@ -1198,6 +1656,9 @@ fn main() {
                 }
             }
             tauri::WindowEvent::Focused(false) if window.label() == "popover" => {
+                if window_shell::is_popover_dragging() {
+                    return;
+                }
                 let pinned = window
                     .app_handle()
                     .try_state::<AppRuntimeState>()
@@ -1215,6 +1676,7 @@ fn main() {
             get_telemetry_snapshot,
             get_live_state,
             get_usage_history,
+            save_reference_price,
             get_live_series,
             get_session_telemetry,
             get_privacy_settings,
@@ -1228,6 +1690,7 @@ fn main() {
             toggle_hud,
             toggle_orb,
             toggle_popover,
+            start_widget_drag,
             get_popover_pinned,
             set_popover_pinned,
             toggle_taskbar,
@@ -1311,5 +1774,329 @@ mod tests {
             let req: ReadRequest = serde_json::from_str(&payload).unwrap();
             assert!(req.validate().is_ok());
         }
+    }
+    #[test]
+    fn live_inputs_sums_concurrent_local_and_opencode_sse_without_double_counting() {
+        let mut inputs = LiveInputs {
+            local: None,
+            sse: telemetry::LiveSpeedState::default(),
+        };
+        let mut local = telemetry::LiveSpeedState {
+            active: true,
+            provider: "codex".into(),
+            session_id: Some("c1".into()),
+            output_tok_per_sec: Some(90.0),
+            generating_count: 1,
+            tool_count: 0,
+            updated_at_ms: 10_000,
+            ..Default::default()
+        };
+        local.agent_rates.insert("codex:c1".into(), 60.0);
+        local.agent_rates.insert("opencode:oc1".into(), 30.0);
+        let sse = telemetry::LiveSpeedState {
+            active: true,
+            provider: "opencode".into(),
+            session_id: Some("oc1".into()),
+            output_tok_per_sec: Some(45.0),
+            generating_count: 1,
+            tool_count: 0,
+            sse_connected: true,
+            updated_at_ms: 10_100,
+            ..Default::default()
+        };
+        inputs.update(local, false);
+        let merged = inputs.update(sse, true);
+        // Local 90 - duplicate opencode SQLite 30 + live SSE 45 = 105.0 tok/s!
+        assert_eq!(merged.output_tok_per_sec, Some(105.0));
+        assert_eq!(merged.generating_count, 2);
+        assert_eq!(merged.agent_rates.get("codex:c1"), Some(&60.0));
+        assert_eq!(merged.agent_rates.get("opencode:oc1"), Some(&45.0));
+    }
+
+    #[test]
+    fn live_inputs_preserves_other_local_opencode_sessions_during_concurrent_sse() {
+        let mut inputs = LiveInputs {
+            local: None,
+            sse: telemetry::LiveSpeedState::default(),
+        };
+        let mut local = telemetry::LiveSpeedState {
+            active: true,
+            provider: "codex".into(),
+            session_id: Some("c1".into()),
+            output_tok_per_sec: Some(85.0),
+            generating_count: 3,
+            tool_count: 0,
+            updated_at_ms: 10_000,
+            ..Default::default()
+        };
+        local.agent_rates.insert("codex:c1".into(), 50.0);
+        local.agent_rates.insert("opencode:oc1".into(), 20.0);
+        local.agent_rates.insert("opencode:oc2".into(), 15.0);
+
+        let mut sse = telemetry::LiveSpeedState {
+            active: true,
+            provider: "opencode".into(),
+            session_id: Some("oc3".into()),
+            output_tok_per_sec: Some(55.0),
+            generating_count: 2,
+            tool_count: 0,
+            sse_connected: true,
+            updated_at_ms: 10_100,
+            ..Default::default()
+        };
+        sse.agent_rates.insert("opencode:oc1".into(), 30.0);
+        sse.agent_rates.insert("opencode:oc3".into(), 25.0);
+
+        inputs.update(local, false);
+        let merged = inputs.update(sse, true);
+        // Only overlapping opencode:oc1 (20) is replaced by SSE (30); opencode:oc2 (15) & codex:c1 (50) & opencode:oc3 (25) ALL survive!
+        assert_eq!(merged.output_tok_per_sec, Some(120.0));
+        assert_eq!(merged.generating_count, 4);
+        assert_eq!(merged.agent_rates.get("codex:c1"), Some(&50.0));
+        assert_eq!(merged.agent_rates.get("opencode:oc1"), Some(&30.0));
+        assert_eq!(merged.agent_rates.get("opencode:oc2"), Some(&15.0));
+        assert_eq!(merged.agent_rates.get("opencode:oc3"), Some(&25.0));
+    }
+
+    #[test]
+    fn cross_provider_project_check_detects_shared_nested_folders_and_unknown_sources() {
+        let root = std::env::temp_dir().join(format!(
+            "prism-cross-ref-{}-{}",
+            std::process::id(),
+            telemetry::now_ms()
+        ));
+        let shared_dir = root.join("workspace/shared-app");
+        let nested_dir = shared_dir.join("packages/web");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+
+        // Populate Claude Code home with 2 sessions: one on exact shared_dir, one on nested_dir.
+        let claude_home = root.join("claude-home");
+        let claude_proj = claude_home.join("projects/-shared");
+        std::fs::create_dir_all(&claude_proj).unwrap();
+        std::fs::write(
+            claude_proj.join("s1.jsonl"),
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"s1\",\"cwd\":{},\"message\":{{\"content\":\"hi\"}}}}\n",
+                serde_json::to_string(&shared_dir.to_string_lossy()).unwrap()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            claude_proj.join("s2.jsonl"),
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"s2\",\"cwd\":{},\"message\":{{\"content\":\"nested\"}}}}\n",
+                serde_json::to_string(&nested_dir.to_string_lossy()).unwrap()
+            ),
+        )
+        .unwrap();
+
+        // Point every other provider to clean empty dirs so real machine homes never affect the test.
+        let mut homes = HashMap::new();
+        for p in ALL_PROVIDER_IDS {
+            let h = root.join(format!("empty-{p}"));
+            std::fs::create_dir_all(&h).unwrap();
+            homes.insert((*p).to_string(), h.to_string_lossy().into_owned());
+        }
+        homes.insert(
+            "claude-code".into(),
+            claude_home.to_string_lossy().into_owned(),
+        );
+
+        let target = vec![shared_dir.to_string_lossy().into_owned()];
+        let check = check_cross_provider_project_references("codex", &target, &homes);
+        assert!(check.is_blocked());
+        assert_eq!(check.total_external, 2);
+        assert_eq!(check.external_refs.len(), 1);
+        assert_eq!(check.external_refs[0].provider, "claude-code");
+        assert_eq!(check.external_refs[0].count, 2);
+
+        let mut plan = serde_json::json!({ "remaining": 0, "paths": target });
+        annotate_cross_provider_plan(&mut plan, &check, "zh");
+        assert_eq!(plan["remaining"], 2);
+        assert_eq!(plan["externalRemaining"], 2);
+        assert_eq!(plan["projectBlocked"], true);
+
+        // Missing custom home for another provider marks it unknown and blocks folder deletion!
+        homes.insert(
+            "dsh".into(),
+            root.join("missing-dsh-home").to_string_lossy().into_owned(),
+        );
+        let unrelated = vec![root.join("unrelated-dir").to_string_lossy().into_owned()];
+        let unknown_check = check_cross_provider_project_references("codex", &unrelated, &homes);
+        assert!(unknown_check.is_blocked());
+        assert!(unknown_check.unknown_providers.contains(&"dsh".to_string()));
+
+        // Clean independent folder with valid empty homes is NOT blocked.
+        let ok_dsh = root.join("ok-dsh");
+        std::fs::create_dir_all(&ok_dsh).unwrap();
+        homes.insert("dsh".into(), ok_dsh.to_string_lossy().into_owned());
+        let ok_check = check_cross_provider_project_references("codex", &unrelated, &homes);
+        assert!(!ok_check.is_blocked());
+        assert_eq!(ok_check.total_external, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn purge_index_removes_descendants_from_affected_ids_and_surfaces_errors() {
+        let root = std::env::temp_dir().join(format!(
+            "prism-purge-desc-{}-{}",
+            std::process::id(),
+            telemetry::now_ms()
+        ));
+        let db = root.join("fts.db");
+        let conn = search_index::open_index_db(&db).unwrap();
+        for (id, word) in [
+            ("p-root", "UNIQUE_PARENT_TOKEN"),
+            ("c-child", "UNIQUE_CHILD_TOKEN"),
+            ("g-grand", "UNIQUE_GRANDCHILD_TOKEN"),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions_fts (provider, session_id, project_title, project_path, session_path, title, body)
+                 VALUES ('codex', ?1, 'Proj', '/work/proj', '/tmp/x.jsonl', ?1, ?2)",
+                rusqlite::params![id, word],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let settings = search_index::PrivacyAndSearchSettings {
+            content_index_enabled: true,
+            ..Default::default()
+        };
+        let req: OperationRequest = serde_json::from_value(serde_json::json!({
+            "action": "delete",
+            "provider": "codex",
+            "language": "zh",
+            "ids": ["p-root"]
+        }))
+        .unwrap();
+        let mut engine_result = serde_json::json!({
+            "message": "已处理 3 条对话。",
+            "affectedIds": ["p-root", "c-child", "g-grand"]
+        });
+        let ids = collect_deleted_ids(&engine_result, &req);
+        purge_index_and_annotate(&mut engine_result, &db, "codex", &ids, "zh");
+        assert!(engine_result.get("indexPurgeWarning").is_none());
+        for word in [
+            "UNIQUE_PARENT_TOKEN",
+            "UNIQUE_CHILD_TOKEN",
+            "UNIQUE_GRANDCHILD_TOKEN",
+        ] {
+            assert!(search_index::search_index(&db, &settings, word, 10)
+                .unwrap()
+                .is_empty());
+        }
+
+        // Force a purge failure by passing a directory path as the DB file -> warning MUST be surfaced!
+        let bad_db = root.join("is-a-directory");
+        std::fs::create_dir_all(&bad_db).unwrap();
+        // Create a dummy file inside? No, purge_sessions checks `db_path.is_file()` first!
+        // Create a corrupted non-SQLite file at `corrupt.db` so `open_index_db` fails cleanly.
+        let corrupt_db = root.join("corrupt.db");
+        std::fs::write(&corrupt_db, b"not-a-valid-sqlite-database-header").unwrap();
+        let mut fail_result = serde_json::json!({ "message": "已处理 1 条对话。" });
+        purge_index_and_annotate(&mut fail_result, &corrupt_db, "codex", &["p-root".into()], "zh");
+        assert!(fail_result["indexPurgeWarning"].as_str().is_some());
+        assert!(fail_result["message"]
+            .as_str()
+            .unwrap()
+            .contains("清理全文索引失败"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cross_provider_project_check_catches_antigravity_secondary_workspace_root() {
+        let root = std::env::temp_dir().join(format!(
+            "prism-ag-multiroot-{}-{}",
+            std::process::id(),
+            telemetry::now_ms()
+        ));
+        let ag_home = root.join("ag-home");
+        std::fs::create_dir_all(ag_home.join("conversations")).unwrap();
+        let conv_id = "11111111-1111-4111-8111-111111111111";
+        std::fs::write(ag_home.join("conversations").join(format!("{conv_id}.db")), b"stub").unwrap();
+
+        let dir_a = root.join("workspace-a");
+        let dir_b = root.join("Équipe");
+        let dir_c = root.join("workspace-c");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&dir_c).unwrap();
+        let to_uri = |p: &std::path::Path| {
+            let s = p.to_string_lossy().replace('\\', "/");
+            format!("file:///{}", s.trim_start_matches('/'))
+        };
+        let uris_json = serde_json::json!([to_uri(&dir_a), to_uri(&dir_b)]).to_string();
+        {
+            let conn = rusqlite::Connection::open(ag_home.join("conversation_summaries.db")).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conversation_summaries(
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    workspace_uris TEXT,
+                    project_id TEXT,
+                    parent_conversation_id TEXT,
+                    step_count INTEGER,
+                    last_modified_time TEXT,
+                    extra TEXT
+                );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'Multi-root AG', ?2, 'p1', NULL, 2, '2026-12-07T00:00:00Z', NULL)",
+                rusqlite::params![conv_id, uris_json],
+            )
+            .unwrap();
+        }
+
+        let mut homes = HashMap::new();
+        for p in ALL_PROVIDER_IDS {
+            let h = root.join(format!("empty-{p}"));
+            std::fs::create_dir_all(&h).unwrap();
+            homes.insert((*p).to_string(), h.to_string_lossy().into_owned());
+        }
+        homes.insert("antigravity".into(), ag_home.to_string_lossy().into_owned());
+
+        // Directory B is SECOND in workspace_uris -> MUST still be caught and blocked!
+        let check_b = check_cross_provider_project_references(
+            "codex",
+            &[dir_b.to_string_lossy().into_owned()],
+            &homes,
+        );
+        assert!(check_b.is_blocked(), "secondary workspace root B must block deletion");
+        assert_eq!(check_b.total_external, 1);
+        assert_eq!(check_b.external_refs[0].provider, "antigravity");
+
+        #[cfg(windows)]
+        {
+            let alternate = root.join("équipe");
+            let check = check_cross_provider_project_references(
+                "codex", &[alternate.to_string_lossy().into_owned()], &homes,
+            );
+            // Respect the actual volume, including case-sensitive directories.
+            assert_eq!(check.is_blocked(), alternate.exists());
+        }
+
+        // Directory A (first root) is also caught.
+        let check_a = check_cross_provider_project_references(
+            "codex",
+            &[dir_a.to_string_lossy().into_owned()],
+            &homes,
+        );
+        assert!(check_a.is_blocked());
+        assert_eq!(check_a.total_external, 1);
+
+        // Unrelated directory C is NOT blocked.
+        let check_c = check_cross_provider_project_references(
+            "codex",
+            &[dir_c.to_string_lossy().into_owned()],
+            &homes,
+        );
+        assert!(!check_c.is_blocked());
+        assert_eq!(check_c.total_external, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

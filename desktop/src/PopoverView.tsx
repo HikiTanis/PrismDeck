@@ -1,4 +1,4 @@
-import { useWindowDrag } from "./useWindowDrag";
+import { useImmediateWindowDrag } from "./useWindowDrag";
 import { useCallback, useContext, useEffect, useMemo, useState } from "react";
 import {
   CurrentLive,
@@ -117,20 +117,62 @@ export function PopoverView({ customApi }: { customApi?: Gateway } = {}) {
   );
   const shownRows = expanded ? treeRows : treeRows.slice(0, 7);
 
-  const drag = useWindowDrag();
+  const drag = useImmediateWindowDrag();
   return (
     <LiveProvider api={api}>
       <div className="popover-shell" {...drag}>
-        <PopoverHero
-          api={api}
-          pinned={pinned}
-          onTogglePin={() => {
-            const next = !pinned;
-            setPinned(next);
-            void api.setPopoverPinned?.(next).then((res) => setPinned(Boolean(res))).catch(() => {});
-          }}
-        />
-        <LiveSpeedChart api={api} compact title="实时" />
+        <div
+          className="pop-drag-bar"
+          data-drag-handle=""
+          title="按住拖动浮窗到任意位置"
+        >
+          <span className="pop-drag-grip" aria-hidden="true" />
+          <div className="pop-corner-actions">
+            <button
+              type="button"
+              className={`hud-btn ${pinned ? "pinned" : ""}`}
+              aria-pressed={pinned}
+              aria-label={pinned ? "取消固定浮窗" : "图钉固定浮窗"}
+              title={
+                pinned
+                  ? "已固定浮窗（点击取消固定）"
+                  : "图钉固定浮窗（默认点击外部自动收起）"
+              }
+              onClick={() => {
+                const next = !pinned;
+                setPinned(next);
+                void api
+                  .setPopoverPinned?.(next)
+                  .then((res) => setPinned(Boolean(res)))
+                  .catch(() => {});
+              }}
+            >
+              <Icon name="pin" />
+            </button>
+            <button
+              type="button"
+              className="hud-btn"
+              aria-label="打开主工作台"
+              title="打开主工作台"
+              onClick={() => void api.openPage?.("cockpit")}
+            >
+              <Icon name="external" />
+            </button>
+            <button
+              type="button"
+              className="hud-btn"
+              aria-label="收起浮窗"
+              title="收起"
+              onClick={() => void api.togglePopover?.()}
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+        <PopoverHero api={api} />
+        <div data-no-drag>
+          <LiveSpeedChart api={api} compact title="实时" />
+        </div>
 
         {/* Sources + Subscription Quotas */}
         <div className="pop-section">
@@ -290,6 +332,11 @@ function AgentRate({
   sessionId: string;
 }) {
   const live = useContext(CurrentLive);
+  const direct = live?.agentRates?.[`${provider}:${sessionId}`];
+  if (typeof direct === "number" && Number.isFinite(direct) && direct > 0) {
+    const prefix = live?.speedProvenance === "estimated" ? "≈" : "";
+    return `${prefix}${direct.toFixed(1)}`;
+  }
   const rate =
     live?.provider === provider && live.sessionId === sessionId
       ? formatLiveRate(live)
@@ -297,27 +344,23 @@ function AgentRate({
   return rate ?? "—";
 }
 
-function PopoverHero({
-  api,
-  pinned,
-  onTogglePin,
-}: {
-  api: Gateway;
-  pinned: boolean;
-  onTogglePin: () => void;
-}) {
+function PopoverHero({ api: _api }: { api: Gateway }) {
   const live = useContext(CurrentLive);
   const speed = measuredRate(live);
+  const genCount = live?.active
+    ? Math.max(live.generatingCount ?? 0, live.activeTool ? 0 : 1)
+    : 0;
+  const toolCount = live?.active
+    ? Math.max(live.toolCount ?? 0, live.activeTool ? 1 : 0)
+    : 0;
   const statusWord = live?.active
-    ? live.activeTool
+    ? live.activeTool && genCount === 0
       ? "工具"
       : "生成中"
     : "空闲";
   const currentSessionState = live?.active
-    ? live.activeTool
-      ? `当前会话状态：工具调用（${live.activeTool}）`
-      : "当前会话状态：生成中"
-    : "当前会话状态：空闲";
+    ? `生成中 ${genCount} · 工具 ${toolCount}${live.activeTool ? `（${live.activeTool}）` : ""}`
+    : "生成中 0 · 工具 0";
 
   return (
     <div className="pop-hero">
@@ -340,41 +383,6 @@ function PopoverHero({
         <small className="muted pop-session-state" title={live?.note}>
           {currentSessionState}
         </small>
-      </div>
-
-      <div className="pop-corner-actions">
-        <button
-          type="button"
-          className={`hud-btn ${pinned ? "pinned" : ""}`}
-          aria-pressed={pinned}
-          aria-label={pinned ? "取消固定浮窗" : "图钉固定浮窗"}
-          title={
-            pinned
-              ? "已固定浮窗（点击取消固定）"
-              : "图钉固定浮窗（默认点击外部自动收起）"
-          }
-          onClick={onTogglePin}
-        >
-          <Icon name="pin" />
-        </button>
-        <button
-          type="button"
-          className="hud-btn"
-          aria-label="打开主工作台"
-          title="打开主工作台"
-          onClick={() => void api.openPage?.("cockpit")}
-        >
-          <Icon name="external" />
-        </button>
-        <button
-          type="button"
-          className="hud-btn"
-          aria-label="收起浮窗"
-          title="收起"
-          onClick={() => void api.togglePopover?.()}
-        >
-          ✕
-        </button>
       </div>
     </div>
   );

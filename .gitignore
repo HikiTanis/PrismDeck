@@ -38,6 +38,10 @@ tests/dsh/.tmp/
 *.dshproject
 *.agchat
 *.agproject
+*.opencodechat
+*.claude-codechat
+*.gemini-clichat
+*.prismdeck-trash-*
 
 # Desktop build and browser verification artifacts
 node_modules/
@@ -45,5 +49,5 @@ desktop/dist/
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
 desktop/src-tauri/engine/
-output/playwright/
+output/
 .playwright-cli/

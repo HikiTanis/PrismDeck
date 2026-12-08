@@ -284,8 +284,8 @@ export function useLiveSeries(api: Gateway) {
         const off = onNativeEvent<LiveTickPoint>(
           "prism://live-tick",
           (point) => {
-            if (pending) pending = [...pending.slice(-159), point];
-            setSeries((old) => [...old.slice(-159), point]);
+            if (pending) pending = [...pending.slice(-299), point];
+            setSeries((old) => [...old.slice(-299), point]);
           },
           () => {
             void api
@@ -295,7 +295,7 @@ export function useLiveSeries(api: Gateway) {
                 const last = history.at(-1)?.timestampMs ?? 0;
                 const newPoints =
                   pending?.filter((p) => p.timestampMs > last) ?? [];
-                setSeries([...history, ...newPoints].slice(-160));
+                setSeries([...history, ...newPoints].slice(-300));
               })
               .catch(() => {})
               .finally(() => {

@@ -13,7 +13,6 @@ const paths = {
   chat: "M21 11a8 8 0 0 1-8 8H7l-5 3V11a9 9 0 0 1 19 0ZM7 10h10M7 14h6",
   settings: "M4 7h16M4 17h16M8 4v6M16 14v6",
   chevron: "m9 5 7 7-7 7",
-  prism: "M12 3 2.5 19.5h19L12 3Zm0 0v16.5M12 13l9.5 6.5M12 13 2.5 19.5",
   gauge: "M12 14l4-4M4.9 19a9 9 0 1 1 14.2 0",
   activity: "M22 12h-4l-3 9L9 3l-3 9H2",
   cpu: "M9 3v2m6-2v2M9 19v2m6-2v2M3 9h2m-2 6h2m14-6h2m-2 6h2M7 7h10v10H7z",

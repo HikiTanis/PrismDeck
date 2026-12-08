@@ -273,13 +273,47 @@ impl Tracker {
             .into(),
             ..Default::default()
         };
-        if let Some((id, s)) = self.steps.iter().max_by_key(|(_, s)| s.last_seen) {
+        if self.steps.is_empty() {
+            return state;
+        }
+        // Aggregate ALL concurrent active OpenCode SSE sessions (rate sum, per-session agent_rates, exact counts).
+        let mut total_rate = 0.0f64;
+        let mut any_rate = false;
+        let mut gen_count = 0usize;
+        let mut tool_count = 0usize;
+        let mut primary: Option<(&String, &Step, Option<f64>)> = None;
+
+        for (id, s) in &self.steps {
+            let r = s.rate(now);
+            if s.tool.is_some() {
+                tool_count += 1;
+            } else {
+                gen_count += 1;
+            }
+            if let Some(val) = r {
+                any_rate = true;
+                total_rate += val;
+                state.agent_rates.insert(format!("opencode:{id}"), val);
+            }
+            let replace = match &primary {
+                None => true,
+                Some((_, best_step, _)) => s.last_seen > best_step.last_seen,
+            };
+            if replace {
+                primary = Some((id, s, r));
+            }
+        }
+
+        if let Some((id, s, _)) = primary {
             state.active = true;
+            state.provider = "opencode".into();
             state.session_id = Some(id.clone());
             state.model = s.model.clone();
             state.active_tool = s.tool.clone();
-            state.output_tok_per_sec = s.rate(now);
-            if state.output_tok_per_sec.is_some() {
+            state.generating_count = gen_count;
+            state.tool_count = tool_count;
+            if any_rate {
+                state.output_tok_per_sec = Some((total_rate * 10.0).round() / 10.0);
                 state.speed_provenance = MetricProvenance::Estimated;
                 state.note = "OpenCode SSE · 最近 4 秒文本增量估算".into();
             } else {
@@ -519,7 +553,11 @@ mod tests {
         assert_eq!(b.session_id.as_deref(), Some("b"));
         assert_eq!(b.ttft_ms, Some(129));
         assert_eq!(b.ttft_provenance, MetricProvenance::Measured);
-        assert!(b.output_tok_per_sec.is_none());
+        // Session b itself has no deltas yet (no pollution), while active session a's 2.0 tok/s is preserved.
+        assert!(b.agent_rates.get("opencode:b").is_none());
+        assert_eq!(b.agent_rates.get("opencode:a"), Some(&2.0));
+        assert_eq!(b.output_tok_per_sec, Some(2.0));
+        assert_eq!(b.generating_count, 2);
         tracker.event(br#"{"type":"message.part.updated","properties":{"part":{"type":"step-finish","sessionID":"b","tokens":{"output":9999}}}}"#, t + Duration::from_millis(700));
         let restored = tracker.snapshot("test", true, t + Duration::from_millis(700));
         assert_eq!(restored.session_id.as_deref(), Some("a"));
@@ -537,6 +575,33 @@ mod tests {
                 .snapshot("test", true, t + Duration::from_secs(6))
                 .active
         );
+    }
+
+    #[test]
+    fn concurrent_opencode_sse_sessions_sum_rates_and_report_per_session_map() {
+        let mut tracker = Tracker::default();
+        let t = Instant::now();
+        tracker.event(
+            br#"{"payload":{"type":"message.part.delta","properties":{"sessionID":"a","messageID":"m1","field":"text","delta":"abcd"}}}"#,
+            t,
+        );
+        tracker.event(
+            br#"{"payload":{"type":"message.part.delta","properties":{"sessionID":"a","messageID":"m1","field":"text","delta":"abcd"}}}"#,
+            t + Duration::from_millis(500),
+        );
+        tracker.event(
+            br#"{"payload":{"type":"message.part.delta","properties":{"sessionID":"b","messageID":"m2","field":"text","delta":"abcdefgh"}}}"#,
+            t,
+        );
+        tracker.event(
+            br#"{"payload":{"type":"message.part.delta","properties":{"sessionID":"b","messageID":"m2","field":"text","delta":"abcdefgh"}}}"#,
+            t + Duration::from_millis(500),
+        );
+        let snap = tracker.snapshot("test", true, t + Duration::from_millis(500));
+        assert_eq!(snap.generating_count, 2);
+        assert_eq!(snap.agent_rates.get("opencode:a"), Some(&2.0));
+        assert_eq!(snap.agent_rates.get("opencode:b"), Some(&4.0));
+        assert_eq!(snap.output_tok_per_sec, Some(6.0));
     }
 
     #[test]

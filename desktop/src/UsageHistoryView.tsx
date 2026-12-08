@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { ModelPriceEditor } from "./ModelPriceEditor";
 import { Button } from "./components/ui";
 import { EffortSignalBars } from "./components/EffortSignalBars";
 import { Icon } from "./components/Icon";
@@ -13,6 +14,7 @@ import {
   type Gateway,
   type HistoryRangeKey,
   type Language,
+  type ModelBreakdownRow,
   type Provider,
   type UsageHistoryReport,
 } from "./types";
@@ -175,9 +177,11 @@ function downloadCsv(filename: string, rows: string[][]) {
 export function UsageHistoryView({
   lang,
   gateway,
+  onPricesChanged,
 }: {
   lang: Language;
   gateway: Gateway;
+  onPricesChanged?: () => void;
 }) {
   const t = (zh: string, en: string) => (lang === "zh" ? zh : en);
   const hatchId = useId();
@@ -187,10 +191,12 @@ export function UsageHistoryView({
   const [providerFilter, setProviderFilter] = useState<string>("all");
   const [metricTab, setMetricTab] = useState<"output" | "cost" | "input">("output");
   const [showSpeedOverlay, setShowSpeedOverlay] = useState(true);
-  const [bottomTab, setBottomTab] = useState<"effort" | "models">("effort");
+  const [bottomTab, setBottomTab] = useState<"effort" | "models" | "daily">("effort");
   const [report, setReport] = useState<UsageHistoryReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [priceEditor, setPriceEditor] = useState<ModelBreakdownRow | null>(null);
+  const [priceRevision, setPriceRevision] = useState(0);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [pinnedIdx, setPinnedIdx] = useState<number | null>(null);
   const [hoveredModelIdx, setHoveredModelIdx] = useState<number | null>(null);
@@ -211,30 +217,57 @@ export function UsageHistoryView({
   }, [report]);
 
   useEffect(() => {
-    if (!gateway.getUsageHistory) return;
-    let alive = true;
+    const fetchHistory = gateway.getUsageHistory?.bind(gateway);
+    if (!fetchHistory) return;
+    let active = true;
+    let pending = false;
     setLoading(true);
     setError("");
     setReport(null);
     setHoveredIdx(null);
     setPinnedIdx(null);
-    void gateway
-      .getUsageHistory(rangeKey, providerFilter)
-      .then((res) => {
-        if (alive) setReport(res);
-      })
-      .catch((reason) => {
-        if (alive) setError(String(reason));
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
-      });
+    async function refresh() {
+      if (!active || pending || document.hidden) return;
+      pending = true;
+      try {
+        const result = await fetchHistory!(rangeKey, providerFilter);
+        if (active) { setReport(result); setError(""); }
+      } catch (reason) {
+        if (active) setError(String(reason));
+      } finally {
+        pending = false;
+        if (active) setLoading(false);
+      }
+    }
+    void refresh();
+    const timer = window.setInterval(refresh, 15000);
+    document.addEventListener("visibilitychange", refresh);
     return () => {
-      alive = false;
+      active = false;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
     };
-  }, [gateway, rangeKey, providerFilter]);
+  }, [gateway, rangeKey, providerFilter, priceRevision]);
 
   const daily = report?.daily || [];
+  const ledgerDays = useMemo(
+    () =>
+      (report?.daily ?? [])
+        .filter((d) => d.requests > 0)
+        .map((d) => ({
+          date: d.date,
+          requests: d.requests,
+          output: d.outputTokens,
+          input: d.inputTokens,
+          read: d.cacheReadTokens,
+          write: d.cacheWriteTokens ?? 0,
+          avgTokPerSec: d.avgTokPerSec,
+          apiEstimatedUsd: d.apiEstimatedUsd,
+          unpricedRequests: d.unpricedRequests,
+        }))
+        .reverse(),
+    [report],
+  );
   const activeIdx = hoveredIdx ?? pinnedIdx;
   const activeDay: DailyHistoryPoint | null =
     activeIdx !== null && daily[activeIdx] ? daily[activeIdx] : null;
@@ -341,9 +374,13 @@ export function UsageHistoryView({
       "OutputTokens",
       "InputTokensInclCache",
       "CacheReadTokens",
+      "CacheWriteTokens",
+      "FreshInputTokens",
       "Requests",
+      "UnpricedRequests",
       "AvgTokPerSec",
       "ApiEstimatedUSD",
+      "CostCoverage",
     ];
     const body = report.daily.map((d) => [
       d.date,
@@ -351,11 +388,15 @@ export function UsageHistoryView({
       String(d.outputTokens),
       String(d.inputTokens),
       String(d.cacheReadTokens),
+      String(d.cacheWriteTokens ?? 0),
+      String(Math.max(0, d.inputTokens - d.cacheReadTokens - (d.cacheWriteTokens ?? 0))),
       String(d.requests),
+      String(d.unpricedRequests),
       d.avgTokPerSec !== null && d.avgTokPerSec !== undefined
         ? String(d.avgTokPerSec)
         : "",
       String(d.apiEstimatedUsd),
+      d.unpricedRequests > 0 ? "LowerBound (unpriced requests excluded)" : "Complete",
     ]);
     downloadCsv(`prismdeck-history-${report.rangeKey}.csv`, [header, ...body]);
   }
@@ -366,16 +407,21 @@ export function UsageHistoryView({
       "Model",
       "Providers",
       "Requests",
+      "UnpricedRequests",
+      "ReferencePriceRequests",
       "OutputTokens",
       "InputTokensInclCache",
       "CacheReadTokens",
       "AvgTokPerSec",
       "ApiEstimatedUSD",
+      "CostCoverage",
     ];
     const body = report.models.map((m) => [
       m.model,
       m.providers.join("|"),
       String(m.requests),
+      String(m.unpricedRequests ?? 0),
+      String(m.referenceRequests ?? 0),
       String(m.outputTokens),
       String(m.inputTokens),
       String(m.cacheReadTokens),
@@ -385,6 +431,11 @@ export function UsageHistoryView({
       m.apiEstimatedUsd !== null && m.apiEstimatedUsd !== undefined
         ? String(m.apiEstimatedUsd)
         : "",
+      (m.unpricedRequests ?? 0) > 0
+        ? "LowerBound (unpriced requests excluded)"
+        : (m.referenceRequests ?? 0) > 0
+          ? "Complete (includes custom reference price)"
+          : "Complete",
     ]);
     downloadCsv(`prismdeck-models-${report.rangeKey}.csv`, [header, ...body]);
   }
@@ -633,6 +684,18 @@ export function UsageHistoryView({
 
   return (
     <section className="history-page">
+      {priceEditor && gateway.saveReferencePrice && (
+        <ModelPriceEditor
+          row={priceEditor}
+          lang={lang}
+          close={() => setPriceEditor(null)}
+          save={async (price) => {
+            await gateway.saveReferencePrice!(priceEditor.model, price);
+            setPriceRevision((n) => n + 1);
+            onPricesChanged?.();
+          }}
+        />
+      )}
       {/* Header: Inline Colored Source Chips + Range Pills + Export */}
       <div className="history-header">
         <div>
@@ -703,21 +766,22 @@ export function UsageHistoryView({
           <div className="history-kpi-grid-4">
             <article className="glass-card history-kpi">
               <div className="kpi-head">
-                <span>{t("输出 token", "Output tokens")}</span>
+                <span>{t("总 token（输入 + 输出）", "Total tokens (input + output)")}</span>
                 {report.outputDeltaPct !== null &&
                   report.outputDeltaPct !== undefined && (
-                    <span
+                    <small
                       className={`num ${report.outputDeltaPct >= 0 ? "delta-pos" : "delta-neg"}`}
                     >
+                      {t("输出", "Out")}{" "}
                       {report.outputDeltaPct >= 0 ? "+" : ""}
                       {report.outputDeltaPct}%
-                    </span>
+                    </small>
                   )}
               </div>
               <strong className="history-kpi-val num">
-                {formatTokens(report.totalOutputTokens)}
+                {formatTokens(report.totalInputTokens + report.totalOutputTokens)}
               </strong>
-              <MiniSparkline values={daily.map((d) => d.outputTokens)} />
+              <MiniSparkline values={daily.map((d) => d.inputTokens + d.outputTokens)} />
               <div className="kpi-cache-bar-wrap">
                 <div className="kpi-cache-track">
                   <div
@@ -727,7 +791,8 @@ export function UsageHistoryView({
                 </div>
                 <small className="muted num">
                   {t("输入 token（含缓存）", "Input tokens (incl. cache)")}{" "}
-                  {formatTokens(report.totalInputTokens)}
+                  {formatTokens(report.totalInputTokens)} · {t("输出", "Output")}{" "}
+                  {formatTokens(report.totalOutputTokens)}
                   {cacheHitPct !== null
                     ? ` · ${t("缓存", "Cache")} ${cacheHitPct.toFixed(0)}%`
                     : ""}
@@ -744,7 +809,7 @@ export function UsageHistoryView({
                 </small>
               </div>
               <strong className="history-kpi-val num">
-                {formatTokens(report.totalRequests)}
+                {report.totalRequests.toLocaleString()}
               </strong>
               <MiniRequestPulseBars daily={daily} />
               <small className="muted num">
@@ -756,7 +821,7 @@ export function UsageHistoryView({
 
             <article className="glass-card history-kpi">
               <div className="kpi-head">
-                <span>{t("平均输出", "Avg speed")}</span>
+                <span>{t("平均输出（token 加权）", "Avg speed (weighted)")}</span>
                 <span className="prov-tag">
                   <i className={`prov-dot prov-dot-${report.speedProvenance}`} />
                   {provenanceLabel(report.speedProvenance, lang)}
@@ -770,7 +835,7 @@ export function UsageHistoryView({
                 <small className="kpi-unit"> tok/s</small>
               </strong>
               <MiniSparkline values={daily.map((d) => d.avgTokPerSec)} />
-              <small className="muted num">
+              <div className="kpi-meta-row num muted">
                 {report.speedDeltaPct !== null &&
                 report.speedDeltaPct !== undefined ? (
                   <span
@@ -783,9 +848,16 @@ export function UsageHistoryView({
                     {report.speedDeltaPct}%
                   </span>
                 ) : (
-                  t("缺失逐段耗时的日期保持留白", "Missing speed days stay blank")
+                  <span>
+                    {t("缺失耗时的日期留白", "Unmeasured days stay blank")}
+                  </span>
                 )}
-              </small>
+                {report.peakTokPerSec != null && report.peakTokPerSec > 0 && (
+                  <span>
+                    {t("峰值", "Peak")} {Math.round(report.peakTokPerSec)} tok/s
+                  </span>
+                )}
+              </div>
             </article>
 
             <article className="glass-card history-kpi">
@@ -801,9 +873,24 @@ export function UsageHistoryView({
                 US{formatUsd(report.totalApiEstimatedUsd)}
               </strong>
               <MiniSparkline values={daily.map((d) => d.apiEstimatedUsd)} />
-              <small className="muted num">
-                {t("日均", "Daily avg")} ≈US{formatUsd(report.dailyAvgUsd)}
-              </small>
+              <div className="kpi-meta-row num muted">
+                <span>
+                  {t("日均", "Daily")} ≈US{formatUsd(report.dailyAvgUsd)}
+                </span>
+                {report.totalCacheSavedUsd != null &&
+                  report.totalCacheSavedUsd >= 0.01 && (
+                    <span
+                      className="cache-saved-pill"
+                      title={t(
+                        "Prompt Cache 相比全额输入单价省下的估算费用",
+                        "Estimated cost saved by Prompt Cache vs full input rate",
+                      )}
+                    >
+                      {t("缓存省", "Saved")} ≈US
+                      {formatUsd(report.totalCacheSavedUsd)}
+                    </span>
+                  )}
+              </div>
             </article>
           </div>
 
@@ -954,6 +1041,12 @@ export function UsageHistoryView({
                           ? `≈${activeDay.avgTokPerSec} tok/s`
                           : "—"}
                       </span>
+                      {activeDay.peakTokPerSec ? (
+                        <>
+                          <span className="muted">{t("日峰值速度", "Peak speed")}</span>
+                          <span>{activeDay.peakTokPerSec} tok/s</span>
+                        </>
+                      ) : null}
                       <span className="muted">{t("费用估值", "API Est.")}</span>
                       <span>
                         {activeDay.unpricedRequests > 0 ? "≥" : "≈"}US
@@ -1178,11 +1271,11 @@ export function UsageHistoryView({
             </section>
           </div>
 
-          {/* Bottom Reasoning Intensity & Models Breakdown Table */}
+          {/* Bottom 3-Tab Detail Card: Reasoning Effort | Models | Daily Ledger */}
           <div className="glass-card history-bottom-card">
             <div className="panel-head">
-              <div className="row">
-                <h3>{t("推理强度与模型分布", "Reasoning Effort & Models")}</h3>
+              <div className="row" style={{ flexWrap: "wrap" }}>
+                <h3>{t("推理强度与模型分布", "Reasoning Effort & Breakdown")}</h3>
                 <div className="segmented">
                   <Button
                     aria-pressed={bottomTab === "effort"}
@@ -1196,11 +1289,22 @@ export function UsageHistoryView({
                   >
                     {t("模型明细", "Models")} ({report.models.length})
                   </Button>
+                  <Button
+                    aria-pressed={bottomTab === "daily"}
+                    onClick={() => setBottomTab("daily")}
+                  >
+                    {t("每日明细", "Daily")} ({ledgerDays.length})
+                  </Button>
                 </div>
               </div>
-              <Button variant="text" onClick={exportModelsCsv}>
+              <Button
+                variant="text"
+                onClick={bottomTab === "daily" ? exportDailyCsv : exportModelsCsv}
+              >
                 <Icon name="download" />
-                {t("导出模型 CSV", "Export Models CSV")}
+                {bottomTab === "daily"
+                  ? t("导出每日 CSV", "Export Daily CSV")
+                  : t("导出模型 CSV", "Export Models CSV")}
               </Button>
             </div>
 
@@ -1237,14 +1341,15 @@ export function UsageHistoryView({
                   </div>
                 ))}
               </div>
-            ) : (
-              <div className="effort-table num">
-                <div className="effort-head muted">
+            ) : bottomTab === "models" ? (
+              <div className="effort-table model-table num">
+                <div className="model-head muted">
                   <span>{t("模型", "Model")}</span>
                   <span>{t("来源", "Sources")}</span>
                   <span className="right">{t("请求", "Calls")}</span>
                   <span className="right">{t("输出", "Output")}</span>
                   <span className="right">{t("缓存命中", "Cache Hit")}</span>
+                  <span className="right">{t("均速", "Avg Speed")}</span>
                   <span className="right">{t("API 估值", "API Est.")}</span>
                 </div>
                 {report.models.map((m) => {
@@ -1253,11 +1358,11 @@ export function UsageHistoryView({
                       ? Math.round((m.cacheReadTokens / m.inputTokens) * 100)
                       : 0;
                   return (
-                    <div key={m.model} className="effort-row">
-                      <strong className="ht-mname" title={m.model}>
+                    <div key={m.model} className="model-row">
+                      <strong className="ht-mname model-name-col" title={m.model}>
                         {m.model}
                       </strong>
-                      <span className="muted">
+                      <span className="muted model-src-col">
                         {m.providers
                           .map((p) => providerNames[p as Provider] || p)
                           .join(" · ")}
@@ -1265,15 +1370,105 @@ export function UsageHistoryView({
                       <span className="right">{m.requests.toLocaleString()}</span>
                       <span className="right">{formatTokens(m.outputTokens)}</span>
                       <span className="right muted">{cachePct}%</span>
-                      <span className="right">
-                        {m.apiEstimatedUsd !== null &&
-                        m.apiEstimatedUsd !== undefined
-                          ? `≈US${formatUsd(m.apiEstimatedUsd)}`
-                          : t("价格未知", "Unpriced")}
+                      <span className="right muted">
+                        {m.avgTokPerSec ? `${Math.round(m.avgTokPerSec)} tok/s` : "—"}
+                      </span>
+                      <span className="right model-cost-cell">
+                        <span>
+                          {m.apiEstimatedUsd !== null &&
+                          m.apiEstimatedUsd !== undefined
+                            ? `${m.unpricedRequests ? "≥" : "≈"}US${formatUsd(m.apiEstimatedUsd)}`
+                            : t("价格未知", "Unpriced")}
+                        </span>
+                        {gateway.saveReferencePrice &&
+                        (m.referencePrice ||
+                          m.unpricedRequests ||
+                          m.apiEstimatedUsd == null) ? (
+                          <button
+                            type="button"
+                            className="model-price-action"
+                            onClick={() => setPriceEditor(m)}
+                          >
+                            {m.referencePrice
+                              ? t("编辑参考价", "Edit price")
+                              : t("设置参考价", "Set price")}
+                          </button>
+                        ) : null}
                       </span>
                     </div>
                   );
                 })}
+              </div>
+            ) : (
+              <div className="daily-token-ledger-tab">
+                <div className="daily-ledger-caption muted">
+                  <strong>
+                    {t("每日用量明细", "Daily usage breakdown")} ·{" "}
+                    {providerFilter === "all"
+                      ? t("全部来源", "All harnesses")
+                      : providerNames[providerFilter as Provider]}
+                  </strong>
+                  <span>
+                    {t(
+                      "输入已包含缓存读取和写入；命中率为缓存读取除以含缓存输入。",
+                      "Input includes cache reads and writes. Hit rate is cached reads divided by inclusive input.",
+                    )}
+                  </span>
+                </div>
+                <div className="daily-token-scroll">
+                  <table>
+                    <thead>
+                      <tr>
+                        {[
+                          t("日期", "Date"),
+                          t("请求", "Requests"),
+                          t("输出", "Output"),
+                          t("输入（含缓存）", "Inclusive input"),
+                          t("新增输入", "Fresh input"),
+                          t("缓存读取", "Cache reads"),
+                          t("缓存写入", "Cache writes"),
+                          t("缓存命中", "Hit rate"),
+                          t("均速", "Avg speed"),
+                          t("费用估值", "API Est."),
+                        ].map((h) => (
+                          <th key={h}>{h}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {ledgerDays.map((d) => (
+                        <tr key={d.date}>
+                          <th>{d.date}</th>
+                          {[
+                            d.requests,
+                            d.output,
+                            d.input,
+                            Math.max(0, d.input - d.read - d.write),
+                            d.read,
+                            d.write,
+                          ].map((n, i) => (
+                            <td key={i}>{n.toLocaleString()}</td>
+                          ))}
+                          <td>
+                            {d.input ? `${((100 * d.read) / d.input).toFixed(1)}%` : "—"}
+                          </td>
+                          <td>
+                            {d.avgTokPerSec ? `${Math.round(d.avgTokPerSec)} tok/s` : "—"}
+                          </td>
+                          <td>
+                            {d.unpricedRequests > 0 ? "≥" : "≈"}US
+                            {formatUsd(d.apiEstimatedUsd)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                {!ledgerDays.length && (
+                  <p className="empty">
+                    {t("所选来源和日期没有记录", "No records for this source and period")}
+                  </p>
+                )}
               </div>
             )}
 
@@ -1284,7 +1479,10 @@ export function UsageHistoryView({
                       `${report.unpricedRequests} 条请求的模型价格未知，未计入费用估值`,
                       `${report.unpricedRequests} requests had unknown pricing and were excluded from cost`,
                     )
-                  : t("全部计费模型已按公开单价折算", "All priced models estimated")}
+                  : t("已计入全部请求", "All requests included")}
+                {report.models.some(m => m.referenceRequests) && t(" · 含自定义参考价", " · Includes custom reference prices")}
+                {report.unpricedRequests > 0 && bottomTab !== "models" && gateway.saveReferencePrice &&
+                  <button className="model-price-action" onClick={() => setBottomTab("models")}>{t("查看模型单价", "Review model prices")}</button>}
               </span>
               <span>
                 🔒{" "}

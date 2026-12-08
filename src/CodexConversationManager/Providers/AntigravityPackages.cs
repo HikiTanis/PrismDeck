@@ -38,7 +38,7 @@ internal static class AntigravityPackages
         {
             if (r.action == "backup")
             {
-                var manifest = Package<PackManifest>(new { action = "export", r.home, staging = stage, r.ids, r.projectIds, r.includeFiles, r.language });
+                var manifest = Package<PackManifest>(new { action = "export", r.home, staging = stage, r.ids, r.projectIds, r.includeFiles, r.includeDescendants, r.language });
                 var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < manifest.projects.Count; i++)
                     manifest.projects[i].target_folder = MainWindowController.UniqueProjectFolder(manifest.projects[i].source_project_name, i + 1, folders);
@@ -54,7 +54,7 @@ internal static class AntigravityPackages
                 }
                 File.WriteAllText(Path.Combine(stage, "manifest.json"), JsonSerialization.NewSerializer().Serialize(manifest), new UTF8Encoding(false));
                 OuterPackageArchive.CreateFromDirectoryAtomic(stage, package);
-                return new { message = L("备份已保存：", "Backup saved: ") + package };
+                return new { message = L("备份已保存：", "Backup saved: ") + package, count = manifest.sessions.Count, subagentCount = manifest.sessions.Count(s => s.is_subagent) };
             }
             OuterPackageArchive.ExtractSafely(package, stage);
             var m = ValidateManifest(JsonSerialization.NewSerializer().Deserialize<PackManifest>(File.ReadAllText(Path.Combine(stage, "manifest.json"))));

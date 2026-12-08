@@ -1,4 +1,4 @@
-use crate::harnesses::{read_native_catalog, read_native_messages};
+use crate::harnesses::{read_native_catalog, read_native_messages_for_index};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -7,13 +7,28 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex,
+        Arc, Mutex, OnceLock,
     },
 };
 
-static INDEX_WRITER: Mutex<()> = Mutex::new(());
-static INDEX_GENERATION: AtomicU64 = AtomicU64::new(0);
+#[derive(Default)]
+struct DbSyncState {
+    writer: Mutex<()>,
+    generation: AtomicU64,
+}
+
+static DB_SYNC: OnceLock<Mutex<HashMap<String, Arc<DbSyncState>>>> = OnceLock::new();
 static SETTINGS_WRITER: Mutex<()> = Mutex::new(());
+
+fn db_sync(db_path: &Path) -> Arc<DbSyncState> {
+    let key = normalize_path_cmp(&db_path.to_string_lossy());
+    let map = DB_SYNC.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(DbSyncState::default()))
+        .clone()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,7 +46,7 @@ pub struct PrivacyAndSearchSettings {
     pub taskbar_enabled: bool,
     #[serde(default)]
     pub taskbar_offset_x: i32,
-    #[serde(default)]
+    #[serde(default = "default_frameless_titlebar")]
     pub frameless_titlebar: bool,
     #[serde(default)]
     pub popover_pinned: bool,
@@ -39,6 +54,10 @@ pub struct PrivacyAndSearchSettings {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_frameless_titlebar() -> bool {
+    cfg!(target_os = "windows")
 }
 
 impl Default for PrivacyAndSearchSettings {
@@ -54,7 +73,7 @@ impl Default for PrivacyAndSearchSettings {
             orb_enabled: true,
             taskbar_enabled: true,
             taskbar_offset_x: 0,
-            frameless_titlebar: false,
+            frameless_titlebar: default_frameless_titlebar(),
             popover_pinned: false,
         }
     }
@@ -77,6 +96,10 @@ pub struct SearchHit {
 pub struct SearchIndexStatus {
     pub enabled: bool,
     pub indexed_sessions: usize,
+    #[serde(default)]
+    pub failed_sessions: usize,
+    #[serde(default)]
+    pub title_only_sessions: usize,
     pub db_bytes: u64,
     pub excluded_projects: Vec<String>,
 }
@@ -112,10 +135,11 @@ pub fn save_settings(settings: &PrivacyAndSearchSettings) -> Result<(), String> 
     let policy_changed = previous.content_index_enabled != settings.content_index_enabled
         || previous.excluded_projects != settings.excluded_projects;
     let db = index_db_path();
+    let sync = db_sync(&db);
     let update_index = policy_changed || (!settings.content_index_enabled && db.is_file());
     let _index_writer = if update_index {
-        INDEX_GENERATION.fetch_add(1, Ordering::SeqCst);
-        let writer = INDEX_WRITER.lock().map_err(|e| e.to_string())?;
+        sync.generation.fetch_add(1, Ordering::SeqCst);
+        let writer = sync.writer.lock().map_err(|e| e.to_string())?;
         if !settings.content_index_enabled {
             clear_existing_index(&db)?;
         } else if db.is_file() {
@@ -145,6 +169,10 @@ pub fn open_index_db(db_path: &Path) -> Result<Connection, String> {
             session_path UNINDEXED,
             title,
             body
+        );
+        CREATE TABLE IF NOT EXISTS index_meta (
+            key TEXT PRIMARY KEY,
+            value INTEGER NOT NULL
         );
         PRAGMA secure_delete = ON;
         INSERT INTO sessions_fts(sessions_fts, rank) VALUES('secure-delete', 1);",
@@ -188,27 +216,39 @@ fn normalize_path_cmp(p: &str) -> String {
 }
 
 pub fn index_status(db_path: &Path, settings: &PrivacyAndSearchSettings) -> SearchIndexStatus {
-    let count = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .ok()
-        .and_then(|c| {
-            c.query_row("SELECT COUNT(*) FROM sessions_fts", [], |r| {
-                r.get::<_, usize>(0)
-            })
+    let (count, failed_sessions, title_only_sessions) =
+        Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .ok()
-        })
-        .unwrap_or(0);
+            .map(|c| {
+                let cnt = c
+                    .query_row("SELECT COUNT(*) FROM sessions_fts", [], |r| {
+                        r.get::<_, usize>(0)
+                    })
+                    .unwrap_or(0);
+                let meta = |k: &str| {
+                    c.query_row("SELECT value FROM index_meta WHERE key = ?1", [k], |r| {
+                        r.get::<_, usize>(0)
+                    })
+                    .unwrap_or(0)
+                };
+                (cnt, meta("failed_sessions"), meta("title_only_sessions"))
+            })
+            .unwrap_or((0, 0, 0));
     let db_bytes = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
     SearchIndexStatus {
         enabled: settings.content_index_enabled,
         indexed_sessions: count,
+        failed_sessions,
+        title_only_sessions,
         db_bytes,
         excluded_projects: settings.excluded_projects.clone(),
     }
 }
 
 pub fn clear_index(db_path: &Path) -> Result<(), String> {
-    INDEX_GENERATION.fetch_add(1, Ordering::SeqCst);
-    let _writer = INDEX_WRITER.lock().map_err(|e| e.to_string())?;
+    let sync = db_sync(db_path);
+    sync.generation.fetch_add(1, Ordering::SeqCst);
+    let _writer = sync.writer.lock().map_err(|e| e.to_string())?;
     clear_existing_index(db_path)
 }
 
@@ -256,8 +296,9 @@ pub fn purge_sessions(
     if session_ids.is_empty() {
         return Ok(0);
     }
-    INDEX_GENERATION.fetch_add(1, Ordering::SeqCst);
-    let _writer = INDEX_WRITER.lock().map_err(|e| e.to_string())?;
+    let sync = db_sync(db_path);
+    sync.generation.fetch_add(1, Ordering::SeqCst);
+    let _writer = sync.writer.lock().map_err(|e| e.to_string())?;
     if !db_path.is_file() {
         return Ok(0);
     }
@@ -300,10 +341,11 @@ pub fn rebuild_index(
     settings: &PrivacyAndSearchSettings,
     custom_homes: &HashMap<String, String>,
 ) -> Result<SearchIndexStatus, String> {
-    let generation = INDEX_GENERATION.load(Ordering::SeqCst);
-    let _writer = INDEX_WRITER.lock().map_err(|e| e.to_string())?;
+    let sync = db_sync(db_path);
+    let generation = sync.generation.load(Ordering::SeqCst);
+    let _writer = sync.writer.lock().map_err(|e| e.to_string())?;
     let check_generation = || {
-        if INDEX_GENERATION.load(Ordering::SeqCst) != generation {
+        if sync.generation.load(Ordering::SeqCst) != generation {
             Err("Index rebuild cancelled because the index changed".to_string())
         } else {
             Ok(())
@@ -334,10 +376,15 @@ pub fn rebuild_index(
         "codex",
         "gemini-cli",
     ];
+    let mut failed_sessions = 0usize;
+    let mut title_only_sessions = 0usize;
     for provider in providers {
         check_generation()?;
         let home = custom_homes.get(provider).map(|s| s.as_str());
-        let catalog = read_native_catalog(provider, home, "zh")?;
+        let Ok(catalog) = read_native_catalog(provider, home, "zh") else {
+            failed_sessions += 1;
+            continue;
+        };
         let mut seen = HashSet::new();
         for project in catalog.projects {
             if is_project_excluded(&project.path, &settings.excluded_projects) {
@@ -345,18 +392,32 @@ pub fn rebuild_index(
             }
             for session in project.sessions {
                 check_generation()?;
-                if !seen.insert(session.id.clone()) {
+                if !seen.insert((session.id.clone(), session.path.clone())) {
                     continue;
                 }
-                let body = read_native_messages(provider, home, &session.id, Some(&session.path))
-                    .map(|messages| {
-                        messages
+                let body = match read_native_messages_for_index(
+                    provider,
+                    home,
+                    &session.id,
+                    Some(&session.path),
+                ) {
+                    Ok(messages) => {
+                        let text = messages
                             .into_iter()
                             .map(|m| m.text)
                             .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default();
+                            .join("\n");
+                        if text.trim().is_empty() {
+                            title_only_sessions += 1;
+                        }
+                        text
+                    }
+                    Err(_) => {
+                        failed_sessions += 1;
+                        title_only_sessions += 1;
+                        String::new()
+                    }
+                };
                 insert_session_document(
                     &tx,
                     provider,
@@ -370,6 +431,11 @@ pub fn rebuild_index(
             }
         }
     }
+    tx.execute(
+        "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('failed_sessions', ?1), ('title_only_sessions', ?2)",
+        params![failed_sessions, title_only_sessions],
+    )
+    .map_err(|e| e.to_string())?;
     check_generation()?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(index_status(db_path, settings))
@@ -548,6 +614,141 @@ mod tests {
                 26
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn indexes_keywords_beyond_100k_chars_claude_subagents_and_reports_title_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "prism-fts-deep-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let db = dir.join("fts.db");
+        let homes: HashMap<_, _> = [
+            "dsh",
+            "opencode",
+            "antigravity",
+            "claude-code",
+            "codex",
+            "gemini-cli",
+        ]
+        .into_iter()
+        .map(|id| (id.to_owned(), dir.join(id).to_string_lossy().into_owned()))
+        .collect();
+
+        // 1. Claude main session with unique keyword AFTER 100,050 chars + 2 subagents sharing sessionId
+        let claude_proj = dir.join("claude-code/projects/-demo");
+        let claude_subs = claude_proj.join("shared-s/subagents");
+        fs::create_dir_all(&claude_subs).unwrap();
+        let long_body = format!("{} BEYOND_HUNDRED_K_MARKER", "x".repeat(100_050));
+        let main_line = serde_json::json!({
+            "type": "assistant",
+            "sessionId": "shared-s",
+            "cwd": "/work/demo",
+            "message": { "content": long_body }
+        });
+        fs::write(claude_proj.join("shared-s.jsonl"), format!("{main_line}\n")).unwrap();
+        fs::write(
+            claude_subs.join("agent-a.jsonl"),
+            "{\"type\":\"user\",\"sessionId\":\"shared-s\",\"isSidechain\":true,\"cwd\":\"/work/demo\",\"message\":{\"content\":\"SUBAGENT_ALPHA_TOKEN\"}}\n",
+        )
+        .unwrap();
+        fs::write(
+            claude_subs.join("agent-b.jsonl"),
+            "{\"type\":\"user\",\"sessionId\":\"shared-s\",\"isSidechain\":true,\"cwd\":\"/work/demo\",\"message\":{\"content\":\"SUBAGENT_BETA_TOKEN\"}}\n",
+        )
+        .unwrap();
+
+        // 2. Empty-body Gemini session -> counted as title_only_sessions
+        let gem_chats = dir.join("gemini-cli/emptyproj/chats");
+        fs::create_dir_all(&gem_chats).unwrap();
+        fs::write(
+            gem_chats.join("empty.json"),
+            "{\"sessionId\":\"gem-empty\",\"messages\":[]}",
+        )
+        .unwrap();
+
+        let all = PrivacyAndSearchSettings {
+            content_index_enabled: true,
+            ..Default::default()
+        };
+        let status = rebuild_index(&db, &all, &homes).unwrap();
+        assert_eq!(status.indexed_sessions, 4);
+        assert!(status.title_only_sessions >= 1);
+
+        let deep_hits = search_index(&db, &all, "BEYOND_HUNDRED_K_MARKER", 10).unwrap();
+        assert_eq!(deep_hits.len(), 1);
+        assert_eq!(deep_hits[0].session_id, "shared-s");
+
+        let alpha = search_index(&db, &all, "SUBAGENT_ALPHA_TOKEN", 10).unwrap();
+        assert_eq!(alpha.len(), 1);
+        assert_eq!(alpha[0].session_id, "shared-s::subagent::agent-a");
+
+        let beta = search_index(&db, &all, "SUBAGENT_BETA_TOKEN", 10).unwrap();
+        assert_eq!(beta.len(), 1);
+        assert_eq!(beta[0].session_id, "shared-s::subagent::agent-b");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_rebuilds_and_clears_on_independent_databases_never_cancel_each_other() {
+        let dir = std::env::temp_dir().join(format!(
+            "prism-fts-parallel-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let make_homes = |tag: &str| {
+            let base = dir.join(tag);
+            let chats = base.join("gemini-cli/p/chats");
+            fs::create_dir_all(&chats).unwrap();
+            for i in 0..8 {
+                let doc = serde_json::json!({
+                    "sessionId": format!("{tag}-{i}"),
+                    "messages": [{ "type": "user", "content": format!("parallel marker {tag} {i}") }]
+                });
+                fs::write(chats.join(format!("session-{i}.json")), doc.to_string()).unwrap();
+            }
+            let homes: HashMap<_, _> = [
+                "dsh",
+                "opencode",
+                "antigravity",
+                "claude-code",
+                "codex",
+                "gemini-cli",
+            ]
+            .into_iter()
+            .map(|id| (id.to_owned(), base.join(id).to_string_lossy().into_owned()))
+            .collect();
+            (base.join("fts.db"), homes)
+        };
+
+        let (db_a, homes_a) = make_homes("alpha");
+        let (db_b, homes_b) = make_homes("beta");
+        let enabled = PrivacyAndSearchSettings {
+            content_index_enabled: true,
+            ..Default::default()
+        };
+        let enabled_b = enabled.clone();
+
+        let t1 = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let status = rebuild_index(&db_a, &enabled, &homes_a).unwrap();
+                assert_eq!(status.indexed_sessions, 8);
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let status = rebuild_index(&db_b, &enabled_b, &homes_b).unwrap();
+                assert_eq!(status.indexed_sessions, 8);
+                let _ = purge_sessions(&db_b, "gemini-cli", &["beta-0".into()]).unwrap();
+                clear_index(&db_b).unwrap();
+            }
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

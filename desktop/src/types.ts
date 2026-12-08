@@ -69,6 +69,9 @@ export interface LiveSpeedState {
   ttftMs?: number | null;
   ttftProvenance: MetricProvenance;
   activeTool?: string | null;
+  generatingCount?: number;
+  toolCount?: number;
+  agentRates?: Record<string, number>;
   sseConnected: boolean;
   sseUrl: string;
   updatedAtMs: number;
@@ -228,6 +231,7 @@ export interface DailyProviderSlice {
   outputTokens: number;
   inputTokens: number;
   cacheReadTokens: number;
+  cacheWriteTokens?: number;
   requests: number;
   apiEstimatedUsd: number;
 }
@@ -248,6 +252,7 @@ export interface DailyHistoryPoint {
   outputTokens: number;
   inputTokens: number;
   cacheReadTokens: number;
+  cacheWriteTokens?: number;
   requests: number;
   unpricedRequests: number;
   apiEstimatedUsd: number;
@@ -266,13 +271,24 @@ export interface EffortBreakdownRow {
   avgTokPerSec?: number | null;
 }
 
+export interface ReferencePrice {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
 export interface ModelBreakdownRow {
   model: string;
+  referencePrice?: ReferencePrice | null;
+  unpricedRequests?: number;
+  referenceRequests?: number;
   providers: string[];
   requests: number;
   outputTokens: number;
   inputTokens: number;
   cacheReadTokens: number;
+  cacheWriteTokens?: number;
   avgTokPerSec?: number | null;
   apiEstimatedUsd?: number | null;
 }
@@ -304,12 +320,15 @@ export interface UsageHistoryReport {
   totalOutputTokens: number;
   totalInputTokens: number;
   totalCacheReadTokens: number;
+  totalCacheWriteTokens?: number;
   totalRequests: number;
   activeDays: number;
   peakInputDay?: string | null;
   avgTokPerSec?: number | null;
+  peakTokPerSec?: number | null;
   speedProvenance: MetricProvenance;
   totalApiEstimatedUsd: number;
+  totalCacheSavedUsd?: number;
   dailyAvgUsd: number;
   unpricedRequests: number;
   outputDeltaPct?: number | null;
@@ -343,6 +362,8 @@ export interface SearchHit {
 export interface SearchIndexStatus {
   enabled: boolean;
   indexedSessions: number;
+  failedSessions?: number;
+  titleOnlySessions?: number;
   dbBytes: number;
   excludedProjects: string[];
 }
@@ -419,6 +440,7 @@ export interface ReadRequest {
 }
 
 export interface Gateway {
+  saveReferencePrice?(model: string, price: ReferencePrice | null): Promise<void>;
   read<T>(request: ReadRequest): Promise<T>;
   operate?<T>(request: OperationRequest): Promise<T>;
   getTelemetry?(forceRefresh?: boolean): Promise<TelemetrySnapshot>;
@@ -494,6 +516,7 @@ export interface OperationRequest {
   token?: string;
   projectMode?: "none" | "recycle" | "permanent";
   includeFiles?: boolean;
+  includeDescendants?: boolean;
   map?: boolean;
   restoreFiles?: boolean;
   permanent?: boolean;

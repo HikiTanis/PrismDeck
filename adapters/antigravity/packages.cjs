@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { list, resolveHome, readSummaryDatabase } = require('./backend.cjs');
-const { captureIndex, importSessions, snapshotSession, sessionPaths, ensureOffline } = require('./operations.cjs');
+const { captureIndex, importSessions, snapshotSession, sessionPaths, ensureOffline, relations, descendants } = require('./operations.cjs');
 const { isContainedHistory, isContainedIndex } = require('./merge.cjs');
 const { checked, validateImportIndex, checkScopedHub, tables } = require('./index-store.cjs');
 const {physicalPath, containsPath} = require('./paths.cjs');
@@ -59,10 +59,19 @@ async function exportNative(r) {
   await ensureOffline(r.home);
   const catalog = list(r.home,r.language);
   const chosen = new Set(r.ids || []), groups = new Set(r.projectIds || []);
+  const seed = new Set(chosen);
+  for (const p of catalog.projects) {
+    if (groups.has(p.id)) {
+      for (const s of p.sessions) if (r.includeFiles || !s.subagent) seed.add(s.id);
+    }
+  }
+  const expanded = r.includeDescendants && seed.size > 0
+    ? new Set(descendants([...seed], relations(r.home)))
+    : seed;
   const projects = [], sessions = [], native = [];
   for (const p of catalog.projects) {
     const whole = groups.delete(p.id);
-    const selected = p.sessions.filter(s => chosen.has(s.id) || (whole && (r.includeFiles || !s.subagent)));
+    const selected = p.sessions.filter(s => expanded.has(s.id) || (whole && (r.includeFiles || !s.subagent)));
     if (!selected.length) continue;
     if (r.includeFiles && !p.canBackupFiles) fail('Cannot identify one local project folder: ' + p.title);
     const key = 'project-' + (projects.length + 1);
@@ -70,6 +79,7 @@ async function exportNative(r) {
       target_folder:key, bundles:[]});
     for (const s of selected) {
       chosen.delete(s.id);
+      expanded.delete(s.id);
       const files = inventory(r.home,s.id);
       if (!files.some(f => f.path === 'conversations/' + s.id + '.db')) fail('A native SQLite conversation is required.');
       const index = await captureIndex(r.home,[s.id]);

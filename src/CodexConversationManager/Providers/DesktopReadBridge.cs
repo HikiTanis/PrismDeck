@@ -29,6 +29,7 @@ internal static class DesktopReadBridge
         public string token { get; set; }
         public string projectMode { get; set; }
         public bool includeFiles { get; set; }
+        public bool includeDescendants { get; set; }
         public bool map { get; set; }
         public bool restoreFiles { get; set; }
         public bool permanent { get; set; }

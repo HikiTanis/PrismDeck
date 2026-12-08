@@ -192,7 +192,10 @@ export function buildUnifiedVault(
       });
 
       for (const s of proj.sessions) {
-        const key = sessionCompositeKey(prov, cat.home, s.id);
+        let key = sessionCompositeKey(prov, cat.home, s.id);
+        if (byKey.has(key) && s.path) {
+          key = `${key}::${s.path}`;
+        }
         const item: UnifiedSession = {
           key,
           provider: prov,
@@ -320,7 +323,8 @@ export function summarizeSelection(
   const hiddenSelected = selectedAll.filter((s) => !visibleSet.has(s.key)).length;
   const writableAll = selectedAll.filter((s) => s.writable);
   const readonlySelected = selectedAll.length - writableAll.length;
-  const exportableMain = selectedAll.filter((s) => !s.session.subagent);
+  // All 6 writable harnesses support exporting explicitly selected sessions (including subagents and descendant trees).
+  const exportable = writableAll;
   const visibleWritable = visibleSessions.filter(
     (s) => selectedKeys.has(s.key) && s.writable,
   );
@@ -341,7 +345,7 @@ export function summarizeSelection(
     hiddenSelected,
     writableSelected: writableAll.length,
     readonlySelected,
-    backupGroups: groupByProviderHome(exportableMain),
+    backupGroups: groupByProviderHome(exportable),
     visibleDeleteGroups: groupByProviderHome(visibleWritable),
     visibleArchiveGroups: groupByProviderHome(visibleArchivable),
     selectedByProvider,

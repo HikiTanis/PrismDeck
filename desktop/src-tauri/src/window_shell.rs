@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
         Mutex, OnceLock,
     },
 };
@@ -15,6 +15,169 @@ use tauri::{
 
 static APPLIED_MATERIAL: OnceLock<Mutex<HashMap<String, (String, Option<bool>)>>> = OnceLock::new();
 static LAST_POPOVER_BLUR_MS: AtomicI64 = AtomicI64::new(0);
+static POPOVER_DRAGGING: AtomicBool = AtomicBool::new(false);
+static DRAG_GENERATION: AtomicU64 = AtomicU64::new(0);
+static ORB_RESTORE_ON_POPOVER_HIDE: AtomicBool = AtomicBool::new(false);
+
+pub fn is_popover_dragging() -> bool {
+    POPOVER_DRAGGING.load(Ordering::SeqCst)
+}
+
+fn emit_widgets_changed(app: &AppHandle) {
+    let orb = app
+        .get_webview_window("orb")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    let popover = app
+        .get_webview_window("popover")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    let _ = app.emit(
+        "prism://widgets-changed",
+        serde_json::json!({ "orb": orb, "popover": popover }),
+    );
+}
+
+/// Hardware-VSync native drag for frameless translucent floating windows (Popover, Orb, HUD).
+/// On Windows, avoids both tao's broken `PostMessageW(WM_NCLBUTTONDOWN, HTCAPTION)` AND
+/// 15.6ms `sleep()` jitter / cross-thread synchronous `SetWindowPos` stalls by locking each
+/// move to `DwmFlush()` (exact monitor refresh rate) with `SWP_ASYNCWINDOWPOS | SWP_NOSENDCHANGING`.
+pub fn start_widget_drag(window: WebviewWindow) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::{POINT, RECT},
+            Graphics::Dwm::DwmFlush,
+            UI::{
+                Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON},
+                WindowsAndMessaging::{
+                    GetCursorPos, GetWindowRect, IsWindow, SetWindowPos, SWP_ASYNCWINDOWPOS,
+                    SWP_NOACTIVATE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER,
+                },
+            },
+        };
+        let hwnd_raw = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+        let is_popover = window.label() == "popover";
+        let label = window.label().to_string();
+        let app_handle = window.app_handle().clone();
+        let gen = DRAG_GENERATION.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+
+        let mut start_pt = POINT { x: 0, y: 0 };
+        let mut start_rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        unsafe {
+            let _ = ReleaseCapture();
+            if GetCursorPos(&mut start_pt) == 0
+                || GetWindowRect(hwnd_raw as _, &mut start_rect) == 0
+            {
+                return window.start_dragging().map_err(|e| e.to_string());
+            }
+            if ((GetAsyncKeyState(VK_LBUTTON as i32) as u16) & 0x8000) == 0 {
+                return Ok(());
+            }
+        }
+
+        if is_popover {
+            POPOVER_DRAGGING.store(true, Ordering::SeqCst);
+        }
+
+        std::thread::spawn(move || {
+            let mut last_x = start_rect.left;
+            let mut last_y = start_rect.top;
+            let mut moved = false;
+            let started = std::time::Instant::now();
+            loop {
+                if DRAG_GENERATION.load(Ordering::SeqCst) != gen
+                    || started.elapsed() > std::time::Duration::from_secs(60)
+                {
+                    break;
+                }
+                unsafe {
+                    if IsWindow(hwnd_raw as _) == 0 {
+                        break;
+                    }
+                    if ((GetAsyncKeyState(VK_LBUTTON as i32) as u16) & 0x8000) == 0 {
+                        break;
+                    }
+                    let mut cur = POINT { x: 0, y: 0 };
+                    if GetCursorPos(&mut cur) != 0 {
+                        let nx = start_rect.left + (cur.x - start_pt.x);
+                        let ny = start_rect.top + (cur.y - start_pt.y);
+                        if nx != last_x || ny != last_y {
+                            last_x = nx;
+                            last_y = ny;
+                            moved = true;
+                            let _ = SetWindowPos(
+                                hwnd_raw as _,
+                                std::ptr::null_mut(),
+                                nx,
+                                ny,
+                                0,
+                                0,
+                                SWP_NOSIZE
+                                    | SWP_NOZORDER
+                                    | SWP_NOACTIVATE
+                                    | SWP_NOSENDCHANGING
+                                    | SWP_ASYNCWINDOWPOS,
+                            );
+                        }
+                    }
+                    // Wait for exact hardware DWM VSync (60/120/144/240Hz); fallback only if DWM unavailable.
+                    if DwmFlush() != 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(4));
+                    }
+                }
+            }
+            // Final clean settling update so WebView2 refreshes screen bounds once after drag ends.
+            if moved {
+                unsafe {
+                    if IsWindow(hwnd_raw as _) != 0 {
+                        let _ = SetWindowPos(
+                            hwnd_raw as _,
+                            std::ptr::null_mut(),
+                            last_x,
+                            last_y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                        );
+                    }
+                }
+            }
+            if is_popover && DRAG_GENERATION.load(Ordering::SeqCst) == gen {
+                POPOVER_DRAGGING.store(false, Ordering::SeqCst);
+            }
+            let _ = app_handle.emit_to(&label, "prism://drag-ended", ());
+        });
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        window.start_dragging().map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(windows)]
+fn apply_rounded_dwm_corners(win: &WebviewWindow) {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    };
+    if let Ok(hwnd) = win.hwnd() {
+        let pref = DWMWCP_ROUND;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd.0 as _,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                &pref as *const _ as _,
+                std::mem::size_of_val(&pref) as u32,
+            );
+        }
+    }
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -237,19 +400,34 @@ pub fn open_page_in_main(app: &AppHandle, page: &str) {
     let _ = app.emit_to("main", "prism://navigate-page", page.to_string());
 }
 
-/// Floating Circular Liquid Glass Speedometer Orb (like Agent Speed bottom-right orb!)
+/// Floating Circular Liquid Glass Speedometer Orb (mutually exclusive with Popover!)
 pub fn ensure_orb_window(app: &AppHandle, show: bool) -> Result<bool, String> {
+    if show {
+        // Orb and Popover never coexist: hide Popover first if visible.
+        ORB_RESTORE_ON_POPOVER_HIDE.store(false, Ordering::SeqCst);
+        if let Some(pop) = app.get_webview_window("popover") {
+            if pop.is_visible().unwrap_or(false) {
+                let _ = set_visible(&pop, false);
+            }
+        }
+    } else {
+        ORB_RESTORE_ON_POPOVER_HIDE.store(false, Ordering::SeqCst);
+    }
+
     if let Some(orb) = app.get_webview_window("orb") {
         set_visible(&orb, show)?;
+        emit_widgets_changed(app);
         return Ok(show);
     }
     if !show {
+        emit_widgets_changed(app);
         return Ok(false);
     }
 
+    // Generous 116x116 transparent canvas around the 84x84 glass lens so ambient glow & drop shadow never clip!
     let orb = WebviewWindowBuilder::new(app, "orb", WebviewUrl::App("index.html#orb".into()))
         .title("PrismDeck Orb")
-        .inner_size(94.0, 94.0)
+        .inner_size(116.0, 116.0)
         .decorations(false)
         .transparent(true)
         .shadow(false)
@@ -263,9 +441,9 @@ pub fn ensure_orb_window(app: &AppHandle, show: bool) -> Result<bool, String> {
     if let Ok(Some(mon)) = orb.current_monitor() {
         let size = mon.size();
         let scale = mon.scale_factor();
-        let orb_px = (94.0 * scale) as i32;
-        let margin_x = (28.0 * scale) as i32;
-        let margin_y = (78.0 * scale) as i32;
+        let orb_px = (116.0 * scale) as i32;
+        let margin_x = (18.0 * scale) as i32;
+        let margin_y = (68.0 * scale) as i32;
         let x = (size.width as i32 - orb_px - margin_x).max(20);
         let y = (size.height as i32 - orb_px - margin_y).max(20);
         let origin = mon.position();
@@ -273,34 +451,61 @@ pub fn ensure_orb_window(app: &AppHandle, show: bool) -> Result<bool, String> {
     }
     #[cfg(windows)]
     apply_toolwindow_style(&orb, false);
+    emit_widgets_changed(app);
     Ok(true)
 }
 
 pub fn toggle_orb_window(app: &AppHandle) -> Result<bool, String> {
     if let Some(orb) = app.get_webview_window("orb") {
-        let visible = !orb.is_visible().map_err(|e| e.to_string())?;
-        set_visible(&orb, visible)?;
-        return Ok(visible);
+        if orb.is_visible().unwrap_or(false) {
+            ORB_RESTORE_ON_POPOVER_HIDE.store(false, Ordering::SeqCst);
+            set_visible(&orb, false)?;
+            emit_widgets_changed(app);
+            return Ok(false);
+        }
     }
     ensure_orb_window(app, true)
 }
 
-/// Compact Agent-Speed-style Translucent Liquid Glass Live Popover Panel
+/// Compact Agent-Speed-style Translucent Liquid Glass Live Popover Panel.
+/// Mutually exclusive with the Floating Orb: opening Popover hides Orb, and closing Popover restores it!
 pub fn toggle_popover_window(app: &AppHandle) -> Result<bool, String> {
     let now = crate::telemetry::now_ms();
     if let Some(pop) = app.get_webview_window("popover") {
         if pop.is_visible().unwrap_or(false) {
             set_visible(&pop, false)?;
+            if ORB_RESTORE_ON_POPOVER_HIDE.swap(false, Ordering::SeqCst) {
+                if let Some(orb) = app.get_webview_window("orb") {
+                    let _ = set_visible(&orb, true);
+                }
+            }
+            emit_widgets_changed(app);
             return Ok(false);
         }
         // Prevent click-bounce when clicking tray/orb while popover just auto-hid on focus loss.
         if now.saturating_sub(LAST_POPOVER_BLUR_MS.load(Ordering::SeqCst)) < 220 {
             return Ok(false);
         }
+        // Hide Orb cleanly while Popover is expanded so they never coexist.
+        if let Some(orb) = app.get_webview_window("orb") {
+            if orb.is_visible().unwrap_or(false) {
+                ORB_RESTORE_ON_POPOVER_HIDE.store(true, Ordering::SeqCst);
+                let _ = set_visible(&orb, false);
+            }
+        }
         // Keep the position chosen by dragging while this window exists.
         set_visible(&pop, true)?;
         pop.set_focus().map_err(|e| e.to_string())?;
+        emit_widgets_changed(app);
         return Ok(true);
+    }
+
+    // Hide Orb cleanly before spawning Popover.
+    if let Some(orb) = app.get_webview_window("orb") {
+        if orb.is_visible().unwrap_or(false) {
+            ORB_RESTORE_ON_POPOVER_HIDE.store(true, Ordering::SeqCst);
+            let _ = set_visible(&orb, false);
+        }
     }
 
     let pop =
@@ -317,8 +522,14 @@ pub fn toggle_popover_window(app: &AppHandle) -> Result<bool, String> {
             .map_err(|e| e.to_string())?;
 
     apply_window_material(&pop, "liquid", None);
+    #[cfg(windows)]
+    {
+        apply_toolwindow_style(&pop, false);
+        apply_rounded_dwm_corners(&pop);
+    }
     position_popover_above_taskbar(&pop);
     let _ = pop.set_focus();
+    emit_widgets_changed(app);
     Ok(true)
 }
 
@@ -327,11 +538,17 @@ pub fn hide_popover_on_blur(app: &AppHandle) {
         if pop.is_visible().unwrap_or(false) {
             LAST_POPOVER_BLUR_MS.store(crate::telemetry::now_ms(), Ordering::SeqCst);
             let _ = set_visible(&pop, false);
+            if ORB_RESTORE_ON_POPOVER_HIDE.swap(false, Ordering::SeqCst) {
+                if let Some(orb) = app.get_webview_window("orb") {
+                    let _ = set_visible(&orb, true);
+                }
+            }
+            emit_widgets_changed(app);
         }
     }
 }
 
-/// Optional Windows frameless integrated titlebar (opt-in; macOS always keeps native traffic lights).
+/// Switch the Windows main window between integrated and system title bars.
 pub fn set_frameless_titlebar(app: &AppHandle, enabled: bool) -> Result<bool, String> {
     #[cfg(target_os = "windows")]
     {

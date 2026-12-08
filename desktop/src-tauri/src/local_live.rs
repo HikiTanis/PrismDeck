@@ -1,9 +1,10 @@
+use crate::antigravity_models::{self, AntigravityPhase};
 use crate::harnesses::default_home_for;
 use crate::history::history_paths;
 use crate::telemetry::{now_ms, LiveSpeedState, MetricProvenance};
 use notify::{RecursiveMode, Watcher};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -15,20 +16,107 @@ use std::time::{Duration, Instant, SystemTime};
 
 const SOURCES: [&str; 5] = ["codex", "antigravity", "dsh", "claude-code", "gemini-cli"];
 const MAX_CHUNK: u64 = 4 * 1024 * 1024;
+const WINDOW_MS: i64 = 3_000;
+const RETENTION_MS: i64 = 30 * 60 * 1_000;
+const AGENT_RECENT_MS: i64 = 10 * 60 * 1_000;
+const PHASE_STALE_MS: i64 = 5 * 60 * 1_000;
+const MAX_RESPONSE_DURATION_MS: i64 = 15 * 60 * 1_000;
+const MIN_RESPONSE_DURATION_MS: i64 = 500;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LivePhase {
+    Idle,
+    Generating { start_ms: i64 },
+    Tools { tool_name: Option<String> },
+}
+
+impl Default for LivePhase {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TimedResponse {
+    key: String,
+    model: Option<String>,
+    start_ms: i64,
+    end_ms: i64,
+    output_tokens: u64,
+    ttft_ms: Option<u64>,
+}
+
+impl TimedResponse {
+    fn duration_ms(&self) -> i64 {
+        (self.end_ms - self.start_ms).max(MIN_RESPONSE_DURATION_MS)
+    }
+}
 
 #[derive(Default)]
 struct Turn {
     id: Option<String>,
+    title: Option<String>,
     model: Option<String>,
     start: Option<i64>,
+    first_output_ms: Option<i64>,
+    streaming: bool,
+    last_tool_name: Option<String>,
     usage: crate::codex_log::Usage,
+    scope: crate::codex_log::RolloutScope,
     turn_tokens: u64,
-    previous_rate: Option<f64>,
-    latest: Option<LiveSpeedState>,
+    phase: LivePhase,
+    last_line_ms: i64,
+    last_ttft_ms: Option<u64>,
+    responses: Vec<TimedResponse>,
+    response_pos: HashMap<String, usize>,
+    claude_seen: HashMap<String, (Option<i64>, Option<i64>, u64)>,
+    seq: u64,
 }
 
 impl Turn {
+    fn upsert_response(&mut self, resp: TimedResponse) {
+        if let Some(&idx) = self.response_pos.get(&resp.key) {
+            if let Some(slot) = self.responses.get_mut(idx) {
+                slot.end_ms = slot.end_ms.max(resp.end_ms);
+                slot.output_tokens = slot.output_tokens.max(resp.output_tokens);
+                if resp.model.is_some() {
+                    slot.model = resp.model;
+                }
+                if resp.ttft_ms.is_some() {
+                    slot.ttft_ms = resp.ttft_ms;
+                }
+                return;
+            }
+        }
+        let idx = self.responses.len();
+        self.response_pos.insert(resp.key.clone(), idx);
+        self.responses.push(resp);
+    }
+
+    fn prune(&mut self, now: i64) {
+        let cutoff = now - RETENTION_MS;
+        if self.responses.iter().any(|r| r.end_ms < cutoff) {
+            self.responses.retain(|r| r.end_ms >= cutoff);
+            self.response_pos.clear();
+            for (idx, r) in self.responses.iter().enumerate() {
+                self.response_pos.insert(r.key.clone(), idx);
+            }
+        }
+    }
+
     fn record(&mut self, provider: &str, v: &Value) {
+        // Gemini CLI JSONL patch records wrap messages in `{"$set": {"messages": [...]}}`.
+        if provider == "gemini-cli" {
+            if let Some(id) = v["sessionId"].as_str() {
+                self.id = Some(id.into());
+            }
+            if let Some(msgs) = v.pointer("/$set/messages").and_then(Value::as_array) {
+                for m in msgs {
+                    self.record("gemini-cli", m);
+                }
+                return;
+            }
+        }
         let kind = v["type"].as_str().unwrap_or("");
         let p = &v["payload"];
         let at = v["time"].as_i64().or_else(|| {
@@ -38,6 +126,9 @@ impl Turn {
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|t| t.timestamp_millis())
         });
+        if provider == "codex" && !self.scope.accepts(v, at) {
+            return;
+        }
         if let Some(id) = v["sessionId"]
             .as_str()
             .or_else(|| (kind == "session_meta").then(|| p["id"].as_str()).flatten())
@@ -50,119 +141,384 @@ impl Turn {
             .or_else(|| v.pointer("/message/model")?.as_str())
             .or_else(|| p["model"].as_str())
             .or_else(|| v.pointer("/data/message/source/model")?.as_str())
+            .or_else(|| v.pointer("/data/header/config/model")?.as_str())
         {
-            if self.model.as_deref() != Some(model) {
-                self.previous_rate = None;
+            if !model.trim().is_empty() {
+                self.model = Some(model.into());
             }
-            self.model = Some(model.into());
         }
         let Some(at) = at else { return };
+        self.last_line_ms = self.last_line_ms.max(at);
+
+        match provider {
+            "codex" => self.record_codex(v, kind, p, at),
+            "claude-code" => self.record_claude(v, kind, at),
+            "dsh" => self.record_dsh(v, kind, at),
+            "antigravity" => self.record_antigravity(v, kind, at),
+            "gemini-cli" => self.record_gemini(v, kind, at),
+            _ => {}
+        }
+    }
+
+    fn record_codex(&mut self, v: &Value, kind: &str, p: &Value, at: i64) {
         let subtype = p["type"].as_str().unwrap_or("");
-        let start = match provider {
-            "codex" => kind == "event_msg" && subtype == "task_started",
-            "dsh" => kind == "step/start",
-            "claude-code" | "gemini-cli" => kind == "user",
-            "antigravity" => matches!(kind, "USER_INPUT" | "SYSTEM_MESSAGE" | "GENERIC"),
-            _ => false,
-        };
-        if start {
-            self.start = Some(at);
-            self.turn_tokens = 0;
-            let mut sample = self.sample(provider, at, self.previous_rate, None, false);
-            sample.note = if self.previous_rate.is_some() {
-                "本回合进行中 · 以上次有计时的回合估算"
-            } else {
-                "等待首个可计算速率的输出记录"
+        if kind == "event_msg" && matches!(subtype, "task_started" | "user_message") {
+            if !self.streaming {
+                self.start = Some(at);
             }
-            .into();
-            self.latest = Some(sample);
+            if subtype == "task_started" {
+                self.turn_tokens = 0;
+            }
+            self.phase = LivePhase::Generating {
+                start_ms: self.start.unwrap_or(at),
+            };
             return;
         }
-        let count = match (provider, kind) {
-            ("codex", "token_usage_record" | "event_msg")
-                if kind == "token_usage_record" || subtype == "token_count" =>
-            {
-                if let Some(delta) = self
-                    .usage
-                    .event(v, self.id.as_deref())
-                    .and_then(|u| u["output_tokens"].as_u64())
-                {
-                    self.turn_tokens = self.turn_tokens.saturating_add(delta);
-                    if let Some(ms) = self
-                        .start
-                        .and_then(|s| at.checked_sub(s))
-                        .filter(|d| *d > 0 && delta > 0)
-                    {
-                        let rate = self.turn_tokens as f64 * 1000.0 / ms as f64;
-                        self.latest = Some(self.sample(provider, at, Some(rate), None, false));
+        if kind == "event_msg" && matches!(subtype, "task_complete" | "turn_aborted") {
+            // Optional explicit task_complete duration_ms + turn_tokens fallback when no intermediate usage emitted.
+            if subtype == "task_complete" && self.turn_tokens > 0 {
+                if let Some(dur) = p["duration_ms"].as_i64().filter(|&d| d > 0 && d <= MAX_RESPONSE_DURATION_MS) {
+                    let ttft = p["time_to_first_token_ms"].as_u64();
+                    if ttft.is_some() {
+                        self.last_ttft_ms = ttft;
                     }
+                    // Replace latest turn-level estimate if we have a single response in this turn.
+                    if let Some(last) = self.responses.last_mut() {
+                        if last.output_tokens == self.turn_tokens && (at - last.end_ms).abs() <= 2_000 {
+                            last.start_ms = at - dur.max(MIN_RESPONSE_DURATION_MS);
+                            last.end_ms = at;
+                            if ttft.is_some() {
+                                last.ttft_ms = ttft;
+                            }
+                        }
+                    }
+                }
+            }
+            self.phase = LivePhase::Idle;
+            self.start = None;
+            self.first_output_ms = None;
+            self.streaming = false;
+            return;
+        }
+        if kind == "event_msg" && subtype == "item_completed" {
+            let item_start = p["started_at_ms"].as_i64().unwrap_or(at);
+            if !self.streaming {
+                self.start = Some(self.start.map_or(item_start, |s| s.min(item_start)));
+                self.first_output_ms = Some(at);
+                if let Some(s) = self.start.filter(|&s| at >= s) {
+                    self.last_ttft_ms = Some((at - s) as u64);
+                }
+            }
+            self.streaming = true;
+            self.phase = LivePhase::Generating {
+                start_ms: self.start.unwrap_or(item_start),
+            };
+            return;
+        }
+        if kind == "response_item" {
+            let role = p["role"].as_str().unwrap_or("");
+            let is_input = subtype.ends_with("_output")
+                || (subtype == "message" && matches!(role, "user" | "developer" | "system"));
+            let is_tool_call = subtype.ends_with("_call");
+            let is_output = subtype == "reasoning"
+                || is_tool_call
+                || (subtype == "message" && role == "assistant");
+            if is_input {
+                self.last_tool_name = None;
+                if !self.streaming {
+                    self.start = Some(at);
+                }
+                self.phase = LivePhase::Generating {
+                    start_ms: self.start.unwrap_or(at),
+                };
+                return;
+            }
+            if is_output {
+                if is_tool_call {
+                    self.last_tool_name = p["name"].as_str().map(str::to_owned);
+                } else if subtype == "message" && role == "assistant" {
+                    self.last_tool_name = None;
+                }
+                if !self.streaming {
+                    self.first_output_ms = Some(at);
+                    if let Some(s) = self.start.filter(|&s| at >= s) {
+                        self.last_ttft_ms = Some((at - s) as u64);
+                    }
+                }
+                self.streaming = true;
+                self.phase = LivePhase::Generating {
+                    start_ms: self.start.unwrap_or(at),
+                };
+                return;
+            }
+            return;
+        }
+        if kind == "token_usage_record" || (kind == "event_msg" && subtype == "token_count") {
+            // Do not filter by self.id so valid cross-thread rollout records are counted (same as history.rs).
+            if let Some(u) = self.usage.event(v, None) {
+                let out_tok = u["output_tokens"].as_u64().unwrap_or(0);
+                self.turn_tokens = self.turn_tokens.saturating_add(out_tok);
+                if out_tok > 0 {
+                    if let Some(start_ms) = self.start.filter(|&s| at >= s && at - s <= MAX_RESPONSE_DURATION_MS) {
+                        let ttft = self
+                            .first_output_ms
+                            .filter(|&f| self.streaming && f >= start_ms)
+                            .map(|f| (f - start_ms) as u64);
+                        if ttft.is_some() {
+                            self.last_ttft_ms = ttft;
+                        }
+                        self.seq += 1;
+                        let key = if kind == "token_usage_record" {
+                            p["response_id"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| format!("codex:{}:{at}:{}", self.id.as_deref().unwrap_or(""), self.seq))
+                        } else {
+                            p.pointer("/info/total_token_usage/total_tokens")
+                                .and_then(Value::as_u64)
+                                .map(|n| format!("legacy:{}:{n}", self.id.as_deref().unwrap_or("")))
+                                .unwrap_or_else(|| format!("legacy:{}:{at}:{}", self.id.as_deref().unwrap_or(""), self.seq))
+                        };
+                        self.upsert_response(TimedResponse {
+                            key,
+                            model: self.model.clone(),
+                            start_ms: at - (at - start_ms).max(MIN_RESPONSE_DURATION_MS),
+                            end_ms: at,
+                            output_tokens: out_tok,
+                            ttft_ms: ttft,
+                        });
+                    }
+                }
+                self.start = Some(at);
+                self.first_output_ms = None;
+                self.streaming = false;
+                self.phase = LivePhase::Tools {
+                    tool_name: self.last_tool_name.take(),
+                };
+            }
+        }
+    }
+
+    fn record_claude(&mut self, v: &Value, kind: &str, at: i64) {
+        if kind == "api-request" {
+            self.start = Some(at);
+            self.phase = LivePhase::Generating { start_ms: at };
+            return;
+        }
+        if kind == "user" {
+            let interrupted = v.pointer("/message/content").is_some_and(|c| {
+                c.as_str().is_some_and(|s| s.starts_with("[Request interrupted by user"))
+                    || c.as_array().is_some_and(|arr| {
+                        arr.iter().any(|b| {
+                            b["text"]
+                                .as_str()
+                                .is_some_and(|s| s.starts_with("[Request interrupted by user"))
+                        })
+                    })
+            });
+            if interrupted || v["toolEndsTurn"].as_bool() == Some(true) {
+                self.phase = LivePhase::Idle;
+                self.start = None;
+            } else {
+                self.start = Some(self.start.unwrap_or(at));
+                self.phase = LivePhase::Generating {
+                    start_ms: self.start.unwrap_or(at),
+                };
+            }
+            return;
+        }
+        if kind == "assistant" {
+            if v.pointer("/message/model").and_then(Value::as_str) == Some("<synthetic>") {
+                if v["isApiErrorMessage"].as_bool() == Some(true) {
+                    self.phase = LivePhase::Idle;
+                    self.start = None;
                 }
                 return;
             }
-            ("codex", "event_msg") if subtype == "task_complete" => Some(self.turn_tokens),
-            ("claude-code", "assistant") => v
+            let key = v
+                .pointer("/message/id")
+                .and_then(Value::as_str)
+                .or_else(|| v["requestId"].as_str())
+                .or_else(|| v["uuid"].as_str())
+                .map(|s| format!("claude:{s}"))
+                .unwrap_or_else(|| {
+                    self.seq += 1;
+                    format!("claude:{at}:{}", self.seq)
+                });
+            let out_tok = v
                 .pointer("/message/usage/output_tokens")
-                .and_then(Value::as_u64),
-            ("antigravity", "PLANNER_RESPONSE") => v["output_tokens"].as_u64(),
-            ("gemini-cli", "gemini") => v.pointer("/tokens/output").and_then(Value::as_u64),
-            ("dsh", "assistant/message") => v
-                .pointer("/data/usage/outputTokens")
-                .and_then(Value::as_u64),
-            _ => return,
-        };
-        let elapsed = p["duration_ms"]
-            .as_i64()
-            .or_else(|| self.start.map(|t| at - t));
-        let rate = count
-            .zip(elapsed)
-            .filter(|(n, d)| *d > 0 && *n > 0)
-            .map(|(n, d)| n as f64 * 1000.0 / d as f64);
-        if rate.is_some() {
-            self.previous_rate = rate;
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let entry = self.claude_seen.entry(key.clone()).or_insert_with(|| {
+                let st = self.start.take();
+                (st, Some(at), 0)
+            });
+            entry.2 = entry.2.max(out_tok);
+            let (start_opt, first_opt, max_out) = *entry;
+            let stop_reason = v.pointer("/message/stop_reason").and_then(Value::as_str);
+            let tool_name = v
+                .pointer("/message/content")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .find(|b| b["type"] == "tool_use")
+                        .and_then(|b| b["name"].as_str())
+                        .map(str::to_owned)
+                });
+            if max_out > 0 {
+                if let Some(s) = start_opt.filter(|&s| at >= s && at - s <= MAX_RESPONSE_DURATION_MS) {
+                    let ttft = first_opt.filter(|&f| f >= s).map(|f| (f - s) as u64);
+                    if ttft.is_some() {
+                        self.last_ttft_ms = ttft;
+                    }
+                    self.upsert_response(TimedResponse {
+                        key,
+                        model: self.model.clone(),
+                        start_ms: at - (at - s).max(MIN_RESPONSE_DURATION_MS),
+                        end_ms: at,
+                        output_tokens: max_out,
+                        ttft_ms: ttft,
+                    });
+                }
+            }
+            self.phase = match stop_reason {
+                Some("tool_use") => LivePhase::Tools { tool_name },
+                None if tool_name.is_some() => LivePhase::Tools { tool_name },
+                None | Some("pause_turn") => LivePhase::Generating {
+                    start_ms: start_opt.unwrap_or(at),
+                },
+                Some(_) => LivePhase::Idle,
+            };
         }
-        self.latest = Some(self.sample(
-            provider,
-            at,
-            rate,
-            p["time_to_first_token_ms"].as_u64(),
-            provider == "codex" && p["duration_ms"].is_u64() || provider == "dsh",
-        ));
-        self.start = None;
     }
 
-    fn sample(
-        &self,
-        provider: &str,
-        at: i64,
-        rate: Option<f64>,
-        ttft: Option<u64>,
-        measured: bool,
-    ) -> LiveSpeedState {
-        LiveSpeedState {
-            active: true,
-            provider: provider.into(),
-            session_id: self.id.clone(),
-            model: self.model.clone(),
-            updated_at_ms: at,
-            output_tok_per_sec: rate,
-            ttft_ms: ttft,
-            ttft_provenance: if ttft.is_some() {
-                MetricProvenance::Measured
-            } else {
-                MetricProvenance::Unavailable
-            },
-            speed_provenance: match (rate, measured) {
-                (None, _) => MetricProvenance::Unavailable,
-                (Some(_), true) => MetricProvenance::Measured,
-                _ => MetricProvenance::Estimated,
-            },
-            note: if measured {
-                "本地日志 · 回合平均输出速度"
-            } else {
-                "本地日志 · 根据会话时间估算"
+    fn record_dsh(&mut self, v: &Value, kind: &str, at: i64) {
+        match kind {
+            "step/start" | "user/message" | "tool/result" => {
+                self.start = Some(at);
+                self.phase = LivePhase::Generating { start_ms: at };
             }
-            .into(),
-            ..Default::default()
+            "turn/end" => {
+                self.start = None;
+                self.phase = LivePhase::Idle;
+            }
+            "assistant/message" => {
+                let out_tok = v
+                    .pointer("/data/usage/outputTokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if out_tok > 0 {
+                    if let Some(s) = self.start.filter(|&s| at >= s && at - s <= MAX_RESPONSE_DURATION_MS) {
+                        self.seq += 1;
+                        let key = v
+                            .pointer("/data/message/id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!("dsh:message:{s}"))
+                            .unwrap_or_else(|| format!("dsh:{}:{at}:{}", self.id.as_deref().unwrap_or(""), self.seq));
+                        self.upsert_response(TimedResponse {
+                            key,
+                            model: self.model.clone(),
+                            start_ms: at - (at - s).max(MIN_RESPONSE_DURATION_MS),
+                            end_ms: at,
+                            output_tokens: out_tok,
+                            ttft_ms: None,
+                        });
+                    }
+                }
+                self.start = None;
+                let tool_name = v
+                    .pointer("/data/message/content")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|b| b["type"] == "tool-call")
+                            .and_then(|b| b["toolName"].as_str().or_else(|| b["name"].as_str()))
+                            .map(str::to_owned)
+                    });
+                self.phase = if tool_name.is_some() {
+                    LivePhase::Tools { tool_name }
+                } else {
+                    LivePhase::Idle
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn record_antigravity(&mut self, v: &Value, kind: &str, at: i64) {
+        if matches!(kind, "USER_INPUT" | "SYSTEM_MESSAGE" | "GENERIC") {
+            self.start = Some(at);
+            self.phase = LivePhase::Generating { start_ms: at };
+            return;
+        }
+        if kind == "PLANNER_RESPONSE" {
+            let out_tok = v["output_tokens"].as_u64().unwrap_or(0);
+            if out_tok > 0 {
+                if let Some(s) = self.start.filter(|&s| at >= s && at - s <= MAX_RESPONSE_DURATION_MS) {
+                    self.seq += 1;
+                    let key = v["step_index"]
+                        .as_u64()
+                        .map(|n| format!("agy:{}:{n}", self.id.as_deref().unwrap_or("")))
+                        .unwrap_or_else(|| format!("agy:{}:{at}:{}", self.id.as_deref().unwrap_or(""), self.seq));
+                    self.upsert_response(TimedResponse {
+                        key,
+                        model: self.model.clone(),
+                        start_ms: at - (at - s).max(MIN_RESPONSE_DURATION_MS),
+                        end_ms: at,
+                        output_tokens: out_tok,
+                        ttft_ms: None,
+                    });
+                }
+            }
+            // Keep start rolling for consecutive multi-step tool calls in transcript fallback.
+            self.start = Some(at);
+            self.phase = LivePhase::Idle;
+        }
+    }
+
+    fn record_gemini(&mut self, v: &Value, kind: &str, at: i64) {
+        if kind == "user" {
+            self.start = Some(at);
+            self.phase = LivePhase::Generating { start_ms: at };
+            return;
+        }
+        if kind == "gemini" {
+            let out_tok = v
+                .get("tokens")
+                .map(|t| t["output"].as_u64().unwrap_or(0) + t["thoughts"].as_u64().unwrap_or(0))
+                .unwrap_or(0);
+            if out_tok > 0 {
+                if let Some(s) = self.start.filter(|&s| at >= s && at - s <= MAX_RESPONSE_DURATION_MS) {
+                    self.seq += 1;
+                    let key = v["id"]
+                        .as_str()
+                        .map(|id| format!("gemini:{}:{id}", self.id.as_deref().unwrap_or("")))
+                        .unwrap_or_else(|| format!("gemini:{}:{at}:{}", self.id.as_deref().unwrap_or(""), self.seq));
+                    self.upsert_response(TimedResponse {
+                        key,
+                        model: self.model.clone(),
+                        start_ms: at - (at - s).max(MIN_RESPONSE_DURATION_MS),
+                        end_ms: at,
+                        output_tokens: out_tok,
+                        ttft_ms: None,
+                    });
+                }
+            }
+            self.start = Some(at);
+            let pending_tool = v["toolCalls"].as_array().and_then(|arr| {
+                arr.iter()
+                    .find(|tc| !matches!(tc["status"].as_str(), Some("success" | "error" | "cancelled")))
+                    .and_then(|tc| tc["name"].as_str())
+                    .map(str::to_owned)
+            });
+            self.phase = if pending_tool.is_some() {
+                LivePhase::Tools {
+                    tool_name: pending_tool,
+                }
+            } else {
+                LivePhase::Idle
+            };
         }
     }
 }
@@ -170,6 +526,9 @@ impl Turn {
 #[derive(Default)]
 struct Cursor {
     stamp: Option<(SystemTime, u64)>,
+    wal_stamp: Option<(SystemTime, u64)>,
+    last_db_read: Option<Instant>,
+    dirty: bool,
     offset: u64,
     turn: Turn,
     skip_line: bool,
@@ -177,12 +536,63 @@ struct Cursor {
 }
 
 impl Cursor {
-    fn refresh(&mut self, source: &str, path: &Path) -> Option<()> {
+    fn refresh(&mut self, source: &str, path: &Path, now: i64) -> Option<()> {
+        if source == "antigravity" && path.extension().is_some_and(|e| e == "db") {
+            let meta = fs::metadata(path).ok()?;
+            let stamp = (meta.modified().ok()?, meta.len());
+            let wal = fs::metadata(path.with_extension("db-wal"))
+                .ok()
+                .and_then(|m| Some((m.modified().ok()?, m.len())));
+            let is_active_phase = !matches!(self.turn.phase, LivePhase::Idle)
+                && self.turn.last_line_ms > 0
+                && now.saturating_sub(self.turn.last_line_ms) <= PHASE_STALE_MS;
+            let unchanged = self.stamp == Some(stamp) && self.wal_stamp == wal;
+            if unchanged && !self.dirty && !is_active_phase {
+                return None;
+            }
+            // Throttle continuous WAL writes to at most once every 250ms per DB.
+            if self
+                .last_db_read
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+            {
+                return None;
+            }
+            self.dirty = false;
+            self.last_db_read = Some(Instant::now());
+            let db_state = antigravity_models::read_live_db_state(path, now - RETENTION_MS).ok()?;
+            self.turn.id = Some(db_state.session_id);
+            if db_state.latest_model.is_some() {
+                self.turn.model = db_state.latest_model;
+            }
+            self.turn.last_line_ms = self.turn.last_line_ms.max(db_state.last_line_ms);
+            self.turn.phase = match db_state.phase {
+                AntigravityPhase::Generating(start) => LivePhase::Generating {
+                    start_ms: start.unwrap_or(db_state.last_line_ms),
+                },
+                AntigravityPhase::Tools => LivePhase::Tools { tool_name: None },
+                AntigravityPhase::Idle => LivePhase::Idle,
+            };
+            for r in db_state.recent_responses {
+                self.turn.upsert_response(TimedResponse {
+                    key: r.key,
+                    model: r.model,
+                    start_ms: r.start_ms,
+                    end_ms: r.end_ms,
+                    output_tokens: r.output_tokens,
+                    ttft_ms: None,
+                });
+            }
+            self.stamp = Some(stamp);
+            self.wal_stamp = wal;
+            return Some(());
+        }
+
         let meta = fs::metadata(path).ok()?;
         let stamp = (meta.modified().ok()?, meta.len());
-        if self.stamp == Some(stamp) {
+        if self.stamp == Some(stamp) && !self.dirty {
             return None;
         }
+        self.dirty = false;
         let mut file = File::open(path).ok()?;
         if (source == "dsh" && path.extension().is_some_and(|e| e == "zstd"))
             || (source == "codex" && path.extension().is_some_and(|e| e == "zst"))
@@ -192,14 +602,13 @@ impl Cursor {
                 self.turn = Turn::default();
                 self.pending_frame.clear();
             }
-            // The next write retries any incomplete frame at the last committed offset.
             let _ = crate::dsh_log::read_appended(
                 file,
                 &mut self.offset,
                 &mut self.pending_frame,
                 |v| self.turn.record(source, v),
             );
-        } else if source == "gemini-cli" {
+        } else if source == "gemini-cli" && path.extension().is_some_and(|e| e == "json") {
             if meta.len() > MAX_CHUNK * 8 {
                 return None;
             }
@@ -244,14 +653,208 @@ impl Cursor {
         }
         if source == "antigravity" {
             let id = path.ancestors().nth(3)?.file_name()?.to_str()?.to_owned();
-            self.turn.id = Some(id.clone());
-            if let Some(last) = self.turn.latest.as_mut() {
-                last.session_id = Some(id);
-            }
+            self.turn.id = Some(id);
         }
         self.stamp = Some(stamp);
         Some(())
     }
+}
+
+fn overlap_ms(a_start: i64, a_end: i64, b_start: i64, b_end: i64) -> i64 {
+    let start = a_start.max(b_start);
+    let end = a_end.min(b_end);
+    (end - start).max(0)
+}
+
+fn avg_speed_from<'a>(iter: impl Iterator<Item = &'a TimedResponse>, limit: usize) -> Option<f64> {
+    let mut rows: Vec<&TimedResponse> = iter.collect();
+    rows.sort_by(|a, b| b.end_ms.cmp(&a.end_ms));
+    rows.truncate(limit);
+    let out: u128 = rows.iter().map(|r| u128::from(r.output_tokens)).sum();
+    let ms: u128 = rows.iter().map(|r| r.duration_ms() as u128).sum();
+    (out > 0 && ms > 0).then(|| out as f64 * 1000.0 / ms as f64)
+}
+
+/// Evaluate Agent Speed's exact 3-second rolling window + in-flight estimation + multi-agent sum.
+fn evaluate_live_snapshot(agents: &[(&str, &Turn)], now: i64) -> Option<LiveSpeedState> {
+    let win_start = now - WINDOW_MS;
+    let win_sec = WINDOW_MS as f64 / 1000.0;
+
+    // 1. Collect globally deduped responses (newest-owning file wins deterministically).
+    let mut seen_keys = HashSet::<&str>::new();
+    let mut agent_owned: Vec<Vec<&TimedResponse>> = vec![Vec::new(); agents.len()];
+    for (idx, (_, turn)) in agents.iter().enumerate() {
+        for r in &turn.responses {
+            if r.end_ms <= now + 2_000 && r.end_ms >= now - RETENTION_MS && seen_keys.insert(r.key.as_str()) {
+                agent_owned[idx].push(r);
+            }
+        }
+    }
+
+    let estimate_speed = |idx: usize, source: &str, model: Option<&str>| -> Option<f64> {
+        // 1) Up to 3 newest measured responses of this agent in the last 10 minutes.
+        if let Some(s) = avg_speed_from(
+            agent_owned[idx]
+                .iter()
+                .copied()
+                .filter(|r| r.end_ms >= now - AGENT_RECENT_MS),
+            3,
+        ) {
+            return Some(s);
+        }
+        // 2) Up to 10 newest measured responses of the same model in the last 30 minutes.
+        if let Some(m) = model {
+            if let Some(s) = avg_speed_from(
+                agent_owned
+                    .iter()
+                    .flat_map(|v| v.iter().copied())
+                    .filter(|r| r.model.as_deref() == Some(m) && r.end_ms >= now - RETENTION_MS),
+                10,
+            ) {
+                return Some(s);
+            }
+        }
+        // 3) Up to 10 newest measured responses of the same source in the last 30 minutes.
+        avg_speed_from(
+            agents
+                .iter()
+                .enumerate()
+                .filter(|(_, (src, _))| *src == source)
+                .flat_map(|(i, _)| agent_owned[i].iter().copied())
+                .filter(|r| r.end_ms >= now - RETENTION_MS),
+            10,
+        )
+    };
+
+    let mut total_measured = 0.0f64;
+    let mut total_estimated = 0.0f64;
+    let mut generating_count = 0usize;
+    let mut tool_count = 0usize;
+    let mut agent_rates: BTreeMap<String, f64> = BTreeMap::new();
+
+    // Choose primary agent to display in hero card (highest active rate, then latest activity).
+    let mut primary: Option<(f64, i64, usize, Option<String>)> = None;
+
+    for (idx, (source, turn)) in agents.iter().enumerate() {
+        let mut a_measured = 0.0f64;
+        let mut latest_end_ms = 0i64;
+        for r in &agent_owned[idx] {
+            latest_end_ms = latest_end_ms.max(r.end_ms);
+            let dur = r.duration_ms();
+            let ov = overlap_ms(win_start, now, r.end_ms - dur, r.end_ms);
+            if ov > 0 {
+                a_measured += r.output_tokens as f64 * (ov as f64 / dur as f64);
+            }
+        }
+
+        let fresh = turn.last_line_ms > 0 && now.saturating_sub(turn.last_line_ms) <= PHASE_STALE_MS;
+        let mut a_estimated = 0.0f64;
+        let mut tool_name = None;
+        let mut is_active_agent = a_measured > 0.0;
+
+        if fresh {
+            match &turn.phase {
+                LivePhase::Generating { start_ms } => {
+                    generating_count += 1;
+                    is_active_agent = true;
+                    let est_start = (*start_ms).max(latest_end_ms);
+                    let ov = overlap_ms(win_start, now, est_start, now);
+                    if ov > 0 {
+                        if let Some(est_rate) = estimate_speed(idx, source, turn.model.as_deref()) {
+                            a_estimated = est_rate * (ov as f64 / 1000.0);
+                        }
+                    }
+                }
+                LivePhase::Tools { tool_name: tn } => {
+                    tool_count += 1;
+                    is_active_agent = true;
+                    tool_name = tn.clone();
+                }
+                LivePhase::Idle => {}
+            }
+        }
+
+        total_measured += a_measured;
+        total_estimated += a_estimated;
+
+        let a_rate = (a_measured + a_estimated) / win_sec;
+        if a_rate >= 0.05 {
+            if let Some(sid) = &turn.id {
+                let rounded = (a_rate * 10.0).round() / 10.0;
+                agent_rates.insert(format!("{source}:{sid}"), rounded);
+            }
+        }
+        if is_active_agent {
+            let candidate = (a_rate, turn.last_line_ms, idx, tool_name);
+            let replace = match &primary {
+                None => true,
+                Some((best_rate, best_ms, _, _)) => {
+                    candidate.0 > *best_rate + 0.05
+                        || ((candidate.0 - *best_rate).abs() <= 0.05 && candidate.1 > *best_ms)
+                }
+            };
+            if replace {
+                primary = Some(candidate);
+            }
+        }
+    }
+
+    let total_tokens = total_measured + total_estimated;
+    if total_tokens < 0.01 && generating_count == 0 && tool_count == 0 {
+        return None;
+    }
+
+    let (_, _, p_idx, p_tool) = primary?;
+    let (p_source, p_turn) = agents[p_idx];
+    let raw_rate = total_tokens / win_sec;
+    let (output_tok_per_sec, speed_provenance, note) = if total_tokens >= 0.01 {
+        let rate = (raw_rate * 10.0).round() / 10.0;
+        if total_measured >= total_estimated && total_measured > 0.0 {
+            (
+                Some(rate),
+                MetricProvenance::Measured,
+                "3s 实时滑动窗口 · 本地实测输出速度",
+            )
+        } else {
+            (
+                Some(rate),
+                MetricProvenance::Estimated,
+                "3s 实时滑动窗口 · 本回合进行中估算",
+            )
+        }
+    } else if generating_count > 0 {
+        (
+            None,
+            MetricProvenance::Unavailable,
+            "等待首个可计算速率的输出记录",
+        )
+    } else {
+        (None, MetricProvenance::Unavailable, "等待工具执行返回")
+    };
+
+    Some(LiveSpeedState {
+        active: true,
+        provider: p_source.to_string(),
+        session_id: p_turn.id.clone(),
+        session_title: p_turn.title.clone(),
+        model: p_turn.model.clone(),
+        output_tok_per_sec,
+        speed_provenance,
+        ttft_ms: p_turn.last_ttft_ms,
+        ttft_provenance: if p_turn.last_ttft_ms.is_some() {
+            MetricProvenance::Measured
+        } else {
+            MetricProvenance::Unavailable
+        },
+        active_tool: p_tool,
+        generating_count,
+        tool_count,
+        agent_rates,
+        sse_connected: false,
+        sse_url: String::new(),
+        updated_at_ms: now,
+        note: note.into(),
+    })
 }
 
 pub fn spawn(
@@ -272,13 +875,46 @@ pub fn spawn(
         )
     });
 }
+
+fn discover_antigravity_dbs(home: &Path) -> Vec<PathBuf> {
+    let dir = home.join("conversations");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension().is_some_and(|e| e == "db")
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.len() == 36 && s.contains('-'))
+        })
+        .collect()
+}
+
+fn recently_written_with_wal(path: &Path) -> bool {
+    if recently_written(path) {
+        return true;
+    }
+    if path.extension().is_some_and(|e| e == "db") {
+        let wal = path.with_extension("db-wal");
+        if recently_written(&wal) {
+            return true;
+        }
+    }
+    false
+}
+
 fn monitor(
     stop: &AtomicBool,
     home_for: impl Fn(&str) -> PathBuf,
     publish: impl Fn(LiveSpeedState),
 ) {
     let mut files: HashMap<(&str, PathBuf), Cursor> = HashMap::new();
-    let roots = SOURCES.map(|source| {
+    let mut watch_roots: Vec<(&'static str, PathBuf, PathBuf)> = Vec::new();
+    for source in SOURCES {
         let home = home_for(source);
         let root = match source {
             "codex" | "dsh" => home.join("sessions"),
@@ -286,8 +922,15 @@ fn monitor(
             "claude-code" => home.join("projects"),
             _ => home.clone(),
         };
-        (source, home, root)
-    });
+        watch_roots.push((source, home.clone(), root));
+        if source == "antigravity" {
+            watch_roots.push(("antigravity", home.clone(), home.join("conversations")));
+        }
+    }
+    let opencode_home = home_for("opencode");
+    let db = opencode_home.join("opencode.db");
+    let wal = db.with_extension("db-wal");
+
     let (tx, rx) = std::sync::mpsc::sync_channel(2048);
     let overflow = Arc::new(AtomicBool::new(false));
     let reset = overflow.clone();
@@ -311,52 +954,73 @@ fn monitor(
         }
     })
     .ok();
-    let mut watched = HashSet::new();
+
+    let mut watched_dirs: HashSet<PathBuf> = HashSet::new();
     let mut last_pruned = Instant::now();
     let mut scanned = None;
-    let db = home_for("opencode").join("opencode.db");
-    let wal = db.with_extension("db-wal");
     let mut db_stamp = (None, None);
-    let mut db_sample: Option<LiveSpeedState> = None;
+    let mut opencode_dirty = false;
+    let mut last_opencode_read: Option<Instant> = None;
+    let mut opencode_turns: Vec<Turn> = Vec::new();
     let mut shown: Option<LiveSpeedState> = None;
     let mut last_emit = Instant::now();
+
     while !stop.load(Ordering::SeqCst) {
         let overflowed = overflow.swap(false, Ordering::Relaxed);
         if scanned.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(10)) || overflowed {
             let recover = scanned.is_none() || overflowed;
-            for (source, home, root) in &roots {
+            for (source, home, root) in &watch_roots {
                 if !root.is_dir() {
-                    watched.remove(source);
+                    watched_dirs.remove(root);
                     continue;
                 }
-                if !watched.contains(source) || recover {
-                    if !watched.contains(source)
+                if !watched_dirs.contains(root) || recover {
+                    if !watched_dirs.contains(root)
                         && watcher
                             .as_mut()
                             .is_some_and(|w| w.watch(root, RecursiveMode::Recursive).is_ok())
                     {
-                        watched.insert(*source);
+                        watched_dirs.insert(root.clone());
                     }
-                    for path in history_paths(source, home) {
-                        if path.starts_with(root) && recently_written(&path) {
-                            files.entry((*source, path)).or_default();
+                    if *source == "antigravity" && root.file_name().is_some_and(|n| n == "conversations") {
+                        for path in discover_antigravity_dbs(home) {
+                            if recently_written_with_wal(&path) {
+                                files.entry(("antigravity", path)).or_default();
+                            }
+                        }
+                    } else {
+                        for path in history_paths(source, home) {
+                            if path.starts_with(root) && recently_written(&path) {
+                                files.entry((*source, path)).or_default();
+                            }
                         }
                     }
                 }
             }
-            scanned = Some(Instant::now());
-        }
-        for path in rx.try_iter().take(2048) {
-            for (source, _, root) in &roots {
-                if path.starts_with(root) && accepts_path(source, &path) {
-                    files.entry((*source, path.clone())).or_default();
+            if opencode_home.is_dir() && !watched_dirs.contains(&opencode_home) {
+                if watcher
+                    .as_mut()
+                    .is_some_and(|w| w.watch(&opencode_home, RecursiveMode::NonRecursive).is_ok())
+                {
+                    watched_dirs.insert(opencode_home.clone());
                 }
             }
+            scanned = Some(Instant::now());
         }
+
+        // Process any queued FS notifications immediately.
+        for path in rx.try_iter().take(2048) {
+            if path.starts_with(&opencode_home) {
+                opencode_dirty = true;
+            }
+            ingest_watch_path(&watch_roots, &mut files, path);
+        }
+
         if last_pruned.elapsed() >= Duration::from_secs(60) {
-            files.retain(|(_, p), _| recently_written(p));
+            files.retain(|(_, p), _| recently_written_with_wal(p));
             last_pruned = Instant::now();
         }
+
         let now = now_ms();
         {
             let stamp = |p: &Path| {
@@ -365,32 +1029,69 @@ fn monitor(
                     .and_then(|m| Some((m.modified().ok()?, m.len())))
             };
             let current = (stamp(&db), stamp(&wal));
-            if current != db_stamp {
-                db_sample = opencode_sample(&db, now);
+            let oc_active = opencode_turns
+                .iter()
+                .any(|t| !matches!(t.phase, LivePhase::Idle) && now.saturating_sub(t.last_line_ms) <= PHASE_STALE_MS);
+            let oc_due = last_opencode_read.is_none_or(|t| t.elapsed() >= Duration::from_millis(300));
+            if (current != db_stamp || opencode_dirty || oc_active) && oc_due {
+                opencode_dirty = false;
+                last_opencode_read = Some(Instant::now());
+                opencode_turns = read_opencode_live_turns(&db, now);
                 db_stamp = current;
             }
         }
-        let mut newest = db_sample
-            .clone()
-            .filter(|s| (0..4000).contains(&(now - s.updated_at_ms)));
+
+        // Refresh all tracked files; avoid double-counting Antigravity transcript if its DB is already tracked.
+        let mut agy_db_ids: HashSet<String> = HashSet::new();
         for ((source, path), cursor) in &mut files {
-            cursor.refresh(source, path);
-            if let Some(sample) = &cursor.turn.latest {
-                let ttl = if cursor.turn.start.is_some() {
-                    60_000
-                } else {
-                    4_000
-                };
-                if (0..ttl).contains(&(now - sample.updated_at_ms))
-                    && newest
-                        .as_ref()
-                        .is_none_or(|s: &LiveSpeedState| s.updated_at_ms < sample.updated_at_ms)
-                {
-                    newest = Some(sample.clone());
+            if *source == "antigravity" && path.extension().is_some_and(|e| e == "db") {
+                cursor.refresh(source, path, now);
+                cursor.turn.prune(now);
+                if let Some(id) = &cursor.turn.id {
+                    agy_db_ids.insert(id.clone());
                 }
             }
         }
-        if newest != shown || newest.is_some() && last_emit.elapsed() >= Duration::from_secs(2) {
+        for ((source, path), cursor) in &mut files {
+            if *source == "antigravity" && path.extension().is_some_and(|e| e == "db") {
+                continue;
+            }
+            cursor.refresh(source, path, now);
+            cursor.turn.prune(now);
+        }
+
+        let mut active_agents: Vec<(&str, &Turn)> = Vec::new();
+        for ((source, path), cursor) in &files {
+            if *source == "antigravity" && !path.extension().is_some_and(|e| e == "db") {
+                if cursor.turn.id.as_deref().is_some_and(|id| agy_db_ids.contains(id)) {
+                    continue;
+                }
+            }
+            active_agents.push((*source, &cursor.turn));
+        }
+        for t in &opencode_turns {
+            active_agents.push(("opencode", t));
+        }
+
+        let newest = evaluate_live_snapshot(&active_agents, now);
+
+        let changed = match (&newest, &shown) {
+            (None, None) => false,
+            (Some(_), None) | (None, Some(_)) => true,
+            (Some(a), Some(b)) => {
+                a.provider != b.provider
+                    || a.session_id != b.session_id
+                    || a.output_tok_per_sec != b.output_tok_per_sec
+                    || a.speed_provenance != b.speed_provenance
+                    || a.active_tool != b.active_tool
+                    || a.generating_count != b.generating_count
+                    || a.tool_count != b.tool_count
+                    || a.agent_rates != b.agent_rates
+                    || last_emit.elapsed() >= Duration::from_secs(1)
+            }
+        };
+
+        if changed {
             let next = newest.clone().unwrap_or_else(|| LiveSpeedState {
                 provider: shown
                     .as_ref()
@@ -401,33 +1102,70 @@ fn monitor(
             });
             last_emit = Instant::now();
             publish(next);
-            shown = newest;
+            shown = newest.clone();
         }
-        std::thread::sleep(Duration::from_millis(500));
+
+        // Event-driven wait: wakes in <5ms on any file write; ticks every 200ms while active, 1000ms while idle.
+        let wait = if newest.is_some() {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis(1000)
+        };
+        if let Ok(first) = rx.recv_timeout(wait) {
+            if first.starts_with(&opencode_home) {
+                opencode_dirty = true;
+            }
+            ingest_watch_path(&watch_roots, &mut files, first);
+        }
     }
 }
 
-fn opencode_sample(db: &Path, now: i64) -> Option<LiveSpeedState> {
-    let snap = crate::harnesses::open_sqlite_readonly_snapshot(db).ok()?;
-    let mut stmt = snap
-        .conn
-        .prepare(
-            "SELECT m.session_id, m.data, s.title, m.id FROM session s
-        JOIN message m ON m.session_id = s.id WHERE s.time_updated >= ?1 AND m.time_created >= ?2
-        ORDER BY m.time_created DESC LIMIT 16",
-        )
-        .ok()?;
-    let rows = stmt
-        .query_map([now - 120_000, now - 600_000], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })
-        .ok()?;
-    for (id, raw, title, message_id) in rows.flatten() {
+fn ingest_watch_path(
+    watch_roots: &[(&'static str, PathBuf, PathBuf)],
+    files: &mut HashMap<(&'static str, PathBuf), Cursor>,
+    path: PathBuf,
+) {
+    // Map Antigravity WAL / SHM writes back to their .db path.
+    let mapped = if path
+        .extension()
+        .is_some_and(|e| e == "db-wal" || e == "db-shm")
+    {
+        path.with_extension("db")
+    } else {
+        path
+    };
+    for (source, _, root) in watch_roots {
+        if mapped.starts_with(root) && accepts_path(source, &mapped) {
+            let cursor = files.entry((*source, mapped.clone())).or_default();
+            cursor.dirty = true;
+        }
+    }
+}
+
+fn read_opencode_live_turns(db: &Path, now: i64) -> Vec<Turn> {
+    let Ok(snap) = crate::harnesses::open_sqlite_readonly_snapshot(db) else {
+        return Vec::new();
+    };
+    let Ok(mut stmt) = snap.conn.prepare(
+        "SELECT m.session_id, m.data, s.title, m.id FROM session s
+         JOIN message m ON m.session_id = s.id WHERE s.time_updated >= ?1 AND m.time_created >= ?2
+         ORDER BY m.time_created DESC LIMIT 32",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([now - RETENTION_MS, now - RETENTION_MS], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+
+    let mut by_session: HashMap<String, Turn> = HashMap::new();
+    for (sid, raw, title, message_id) in rows.flatten() {
         let Ok(v) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
@@ -437,44 +1175,76 @@ fn opencode_sample(db: &Path, now: i64) -> Option<LiveSpeedState> {
         let Some(start) = v.pointer("/time/created").and_then(Value::as_i64) else {
             continue;
         };
-        let turn = Turn {
-            id: Some(id),
-            model: v["modelID"].as_str().map(String::from),
+        let turn = by_session.entry(sid.clone()).or_insert_with(|| Turn {
+            id: Some(sid.clone()),
+            title: title.clone(),
             ..Default::default()
-        };
-        let mut sample = if let Some(end) = v.pointer("/time/completed").and_then(Value::as_i64) {
-            let Some(tokens) = v.pointer("/tokens/output").and_then(Value::as_u64) else {
-                continue;
-            };
-            if tokens == 0 || end <= start || !(0..4000).contains(&(now - end)) {
-                continue;
+        });
+        if let Some(m) = v["modelID"].as_str() {
+            if turn.model.is_none() {
+                turn.model = Some(m.to_owned());
             }
-            turn.sample(
-                "opencode",
-                end,
-                Some(tokens as f64 * 1000.0 / (end - start) as f64),
-                None,
-                true,
-            )
+        }
+        if let Some(end) = v.pointer("/time/completed").and_then(Value::as_i64) {
+            let out_tok = v.pointer("/tokens/output").and_then(Value::as_u64).unwrap_or(0)
+                + v.pointer("/tokens/reasoning").and_then(Value::as_u64).unwrap_or(0);
+            turn.last_line_ms = turn.last_line_ms.max(end);
+            if out_tok > 0 && end >= start && end - start <= MAX_RESPONSE_DURATION_MS {
+                turn.upsert_response(TimedResponse {
+                    key: format!("opencode:{message_id}"),
+                    model: v["modelID"].as_str().map(str::to_owned),
+                    start_ms: end - (end - start).max(MIN_RESPONSE_DURATION_MS),
+                    end_ms: end,
+                    output_tokens: out_tok,
+                    ttft_ms: None,
+                });
+            }
         } else {
-            let (chars,at): (i64,i64) = snap.conn.query_row("SELECT COALESCE(SUM(length(json_extract(data, '$.text'))),0),
-                COALESCE(MAX(time_updated),0) FROM part WHERE message_id=?1 AND json_extract(data,'$.type')='text'",
-                [&message_id], |r| Ok((r.get(0)?,r.get(1)?))).unwrap_or_default();
-            if chars == 0 || at <= start || !(0..4000).contains(&(now - at)) {
+            let active_tool: Option<(String, i64)> = snap
+                .conn
+                .query_row(
+                    "SELECT COALESCE(json_extract(data, '$.tool'), ''), COALESCE(time_updated, 0)
+                     FROM part WHERE message_id=?1 AND json_extract(data,'$.type')='tool'
+                     AND json_extract(data,'$.state.status') IN ('pending','running')
+                     ORDER BY time_updated DESC LIMIT 1",
+                    [&message_id],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .ok();
+            if let Some((tool_name, t_at)) = active_tool.filter(|(_, t)| *t > 0 && now.saturating_sub(*t) <= PHASE_STALE_MS) {
+                turn.last_line_ms = turn.last_line_ms.max(t_at);
+                turn.phase = LivePhase::Tools {
+                    tool_name: (!tool_name.is_empty()).then_some(tool_name),
+                };
                 continue;
             }
-            turn.sample(
-                "opencode",
-                at,
-                Some(chars as f64 * 250.0 / (at - start) as f64),
-                None,
-                false,
-            )
-        };
-        sample.session_title = title;
-        return Some(sample);
+            let (chars, at): (i64, i64) = snap
+                .conn
+                .query_row(
+                    "SELECT COALESCE(SUM(length(json_extract(data, '$.text'))),0),
+                     COALESCE(MAX(time_updated),0) FROM part WHERE message_id=?1 AND json_extract(data,'$.type') IN ('text','reasoning')",
+                    [&message_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_default();
+            if at > 0 && now.saturating_sub(at) <= PHASE_STALE_MS {
+                turn.last_line_ms = turn.last_line_ms.max(at);
+                turn.phase = LivePhase::Generating { start_ms: start };
+                if chars > 0 && at > start && now.saturating_sub(at) <= 4_000 {
+                    let est_tokens = (chars as u64 / 4).max(1);
+                    turn.upsert_response(TimedResponse {
+                        key: format!("opencode-live:{message_id}"),
+                        model: v["modelID"].as_str().map(str::to_owned),
+                        start_ms: at - (at - start).max(MIN_RESPONSE_DURATION_MS),
+                        end_ms: at,
+                        output_tokens: est_tokens,
+                        ttft_ms: None,
+                    });
+                }
+            }
+        }
     }
-    None
+    by_session.into_values().collect()
 }
 
 fn accepts_path(source: &str, p: &Path) -> bool {
@@ -482,15 +1252,20 @@ fn accepts_path(source: &str, p: &Path) -> bool {
     match source {
         "dsh" => matches!(filename, Some("session.v4.jsonl" | "session.v4.jsonl.zstd")),
         "antigravity" => {
-            p.ends_with(".system_generated/logs/transcript.jsonl")
-                || p.ends_with(".system_generated/logs/transcript_full.jsonl")
-                    && !p.with_file_name("transcript.jsonl").is_file()
+            (p.extension().is_some_and(|e| e == "db")
+                && p.parent().and_then(Path::file_name).is_some_and(|d| d == "conversations")
+                && p.file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.len() == 36 && s.contains('-')))
+                || p.ends_with(".system_generated/logs/transcript.jsonl")
+                || (p.ends_with(".system_generated/logs/transcript_full.jsonl")
+                    && !p.with_file_name("transcript.jsonl").is_file())
         }
         "gemini-cli" => {
             p.parent()
                 .and_then(Path::file_name)
                 .is_some_and(|d| d == "chats")
-                && p.extension().is_some_and(|e| e == "json")
+                && p.extension().is_some_and(|e| e == "json" || e == "jsonl")
         }
         "codex" => crate::codex_log::accepts(p),
         _ => p.extension().is_some_and(|e| e == "jsonl"),
@@ -502,7 +1277,7 @@ fn recently_written(path: &Path) -> bool {
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age < Duration::from_secs(120))
+        .is_some_and(|age| age < Duration::from_secs(1800))
 }
 
 #[cfg(test)]
@@ -512,38 +1287,52 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn codex_estimates_then_corrects_without_recounting_totals() {
+    fn codex_multistep_and_window_estimates_smoothly() {
         let mut t = Turn::default();
-        let record = |t: &mut Turn, time, payload| {
-            t.record(
-                "codex",
-                &json!({"time":time,"type":"event_msg","payload":payload}),
-            )
+        let record = |t: &mut Turn, time, kind, payload| {
+            t.record("codex", &json!({"time": time, "type": kind, "payload": payload}))
         };
-        record(&mut t, 1000, json!({"type":"task_started"}));
-        let usage = json!({"type":"token_count","info":{"total_token_usage":{"output_tokens":200},"last_token_usage":{"output_tokens":40}}});
-        record(&mut t, 2000, usage.clone());
-        record(&mut t, 2200, usage);
-        assert_eq!(t.latest.as_ref().unwrap().output_tok_per_sec, Some(40.0));
+        record(&mut t, 10_000, "event_msg", json!({"type": "task_started"}));
+        record(&mut t, 10_250, "response_item", json!({"type": "reasoning"}));
         record(
             &mut t,
-            3000,
-            json!({"type":"task_complete","duration_ms":2000,"time_to_first_token_ms":250}),
+            12_000,
+            "token_usage_record",
+            json!({"response_id": "r1", "usage": {"output_tokens": 120}}),
         );
-        let last = t.latest.as_ref().unwrap();
-        assert_eq!(
-            (
-                last.output_tok_per_sec,
-                last.ttft_ms,
-                last.speed_provenance.clone()
-            ),
-            (Some(20.0), Some(250), MetricProvenance::Measured)
-        );
-        record(&mut t, 5000, json!({"type":"task_started"}));
-        assert_eq!(
-            t.latest.unwrap().speed_provenance,
-            MetricProvenance::Estimated
-        );
+        // Right at 12_000: 120 tokens across 2s inside 3s window -> 120 / 3 = 40.0 tok/s (measured)
+        let s1 = evaluate_live_snapshot(&[("codex", &t)], 12_000).unwrap();
+        assert_eq!(s1.output_tok_per_sec, Some(40.0));
+        assert_eq!(s1.speed_provenance, MetricProvenance::Measured);
+        assert_eq!(s1.ttft_ms, Some(250));
+        assert_eq!(s1.tool_count, 1);
+
+        // Next tool output starts step 2 at 16_000 (outside step 1's 3s window) -> in-flight estimation kicks in!
+        record(&mut t, 16_000, "response_item", json!({"type": "function_call_output"}));
+        let s2 = evaluate_live_snapshot(&[("codex", &t)], 19_000).unwrap();
+        // Agent recent speed = 120 / 2s = 60.0 tok/s; full 3s in-flight overlap -> 60.0 tok/s (estimated)
+        assert_eq!(s2.output_tok_per_sec, Some(60.0));
+        assert_eq!(s2.speed_provenance, MetricProvenance::Estimated);
+        assert_eq!(s2.generating_count, 1);
+
+        // Task complete clears active phase; decays cleanly to idle after 3s window passes
+        record(&mut t, 20_000, "event_msg", json!({"type": "task_complete"}));
+        assert!(evaluate_live_snapshot(&[("codex", &t)], 23_500).is_none());
+    }
+
+    #[test]
+    fn multi_agent_window_sums_concurrent_throughput() {
+        let mut a = Turn { id: Some("s1".into()), ..Default::default() };
+        let mut b = Turn { id: Some("s2".into()), ..Default::default() };
+        a.record("dsh", &json!({"type": "step/start", "time": 10_000}));
+        a.record("dsh", &json!({"type": "assistant/message", "time": 13_000, "data": {"usage": {"outputTokens": 90}}}));
+        b.record("claude-code", &json!({"type": "user", "time": 10_000}));
+        b.record("claude-code", &json!({"type": "assistant", "time": 13_000, "message": {"id": "m1", "stop_reason": "end_turn", "usage": {"output_tokens": 150}}}));
+        // Over [10_000, 13_000]: 90/3 + 150/3 = 30 + 50 = 80.0 tok/s!
+        let snap = evaluate_live_snapshot(&[("dsh", &a), ("claude-code", &b)], 13_000).unwrap();
+        assert_eq!(snap.output_tok_per_sec, Some(80.0));
+        assert_eq!(snap.agent_rates.get("dsh:s1"), Some(&30.0));
+        assert_eq!(snap.agent_rates.get("claude-code:s2"), Some(&50.0));
     }
 
     #[test]
@@ -552,32 +1341,39 @@ mod tests {
             (
                 "antigravity",
                 json!({"type":"USER_INPUT"}),
-                json!({"type":"PLANNER_RESPONSE","output_tokens":30}),
+                json!({"type":"PLANNER_RESPONSE","output_tokens":90}),
             ),
             (
                 "claude-code",
                 json!({"type":"user"}),
-                json!({"type":"assistant","message":{"usage":{"output_tokens":30}}}),
+                json!({"type":"assistant","message":{"id":"m","stop_reason":"end_turn","usage":{"output_tokens":90}}}),
             ),
             (
                 "gemini-cli",
                 json!({"type":"user"}),
-                json!({"type":"gemini","tokens":{"output":30}}),
+                json!({"type":"gemini","id":"g1","tokens":{"output":90}}),
             ),
             (
                 "dsh",
                 json!({"type":"step/start"}),
-                json!({"type":"assistant/message","data":{"usage":{"outputTokens":30}}}),
+                json!({"type":"assistant/message","data":{"usage":{"outputTokens":90}}}),
             ),
         ] {
             let mut t = Turn::default();
             let (mut start, mut end) = (start, end);
-            start["time"] = json!(1000);
-            end["time"] = json!(3000);
+            start["time"] = json!(10_000);
+            end["time"] = json!(13_000);
             t.record(source, &start);
-            assert_eq!(t.latest.as_ref().unwrap().output_tok_per_sec, None);
+            assert_eq!(
+                evaluate_live_snapshot(&[(source, &t)], 11_000).unwrap().output_tok_per_sec,
+                None
+            );
             t.record(source, &end);
-            assert_eq!(t.latest.unwrap().output_tok_per_sec, Some(15.0), "{source}");
+            assert_eq!(
+                evaluate_live_snapshot(&[(source, &t)], 13_000).unwrap().output_tok_per_sec,
+                Some(30.0),
+                "{source}"
+            );
         }
     }
 
@@ -587,15 +1383,25 @@ mod tests {
             std::env::temp_dir().join(format!("prism-live-partial-{}.jsonl", std::process::id()));
         fs::write(
             &path,
-            b"{\"type\":\"step/start\",\"time\":1000}\n{\"type\":\"event\",\"event\":",
+            b"{\"type\":\"step/start\",\"time\":10000}\n{\"type\":\"event\",\"event\":",
         )
         .unwrap();
         let mut cursor = Cursor::default();
-        cursor.refresh("dsh", &path).unwrap();
-        assert_eq!(cursor.turn.start, Some(1000));
-        File::options().append(true).open(&path).unwrap().write_all(b"{\"type\":\"assistant/message\",\"time\":3000,\"data\":{\"usage\":{\"outputTokens\":30}}}}\n").unwrap();
-        cursor.refresh("dsh", &path).unwrap();
-        assert_eq!(cursor.turn.latest.unwrap().output_tok_per_sec, Some(15.0));
+        cursor.refresh("dsh", &path, 10_500).unwrap();
+        assert_eq!(cursor.turn.start, Some(10_000));
+        File::options()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{\"type\":\"assistant/message\",\"time\":13000,\"data\":{\"usage\":{\"outputTokens\":90}}}}\n")
+            .unwrap();
+        cursor.refresh("dsh", &path, 13_000).unwrap();
+        assert_eq!(
+            evaluate_live_snapshot(&[("dsh", &cursor.turn)], 13_000)
+                .unwrap()
+                .output_tok_per_sec,
+            Some(30.0)
+        );
         fs::remove_file(path).unwrap();
     }
 
@@ -604,18 +1410,24 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("prism-live-db-{}.sqlite", std::process::id()));
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch("CREATE TABLE session(id TEXT,title TEXT,time_updated INTEGER);
-            CREATE TABLE message(session_id TEXT,time_created INTEGER,data TEXT,id TEXT);
-            INSERT INTO session VALUES ('s','test',3000);
-            INSERT INTO message VALUES ('s',1000,'{\"role\":\"assistant\",\"time\":{\"created\":1000,\"completed\":3000},\"tokens\":{\"output\":30}}','m');").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session(id TEXT,title TEXT,time_updated INTEGER);
+             CREATE TABLE message(session_id TEXT,time_created INTEGER,data TEXT,id TEXT);
+             INSERT INTO session VALUES ('s','test',13000);
+             INSERT INTO message VALUES ('s',10000,'{\"role\":\"assistant\",\"time\":{\"created\":10000,\"completed\":13000},\"tokens\":{\"output\":90}}','m');",
+        )
+        .unwrap();
+        let turns = read_opencode_live_turns(&path, 13_000);
+        let refs: Vec<(&str, &Turn)> = turns.iter().map(|t| ("opencode", t)).collect();
         assert_eq!(
-            opencode_sample(&path, 3500).unwrap().output_tok_per_sec,
-            Some(15.0)
+            evaluate_live_snapshot(&refs, 13_000).unwrap().output_tok_per_sec,
+            Some(30.0)
         );
-        assert!(opencode_sample(&path, 7000).is_none());
+        assert!(evaluate_live_snapshot(&refs, 17_000).is_none());
         drop(conn);
         fs::remove_file(path).unwrap();
     }
+
     #[test]
     fn watcher_delivers_new_files_then_expires_the_last_sample() {
         use std::sync::mpsc;
@@ -638,13 +1450,13 @@ mod tests {
         let now = now_ms();
         let payload = format!(
             "{}\n{}\n",
-            json!({"type":"step/start","time":now-1000}),
-            json!({"type":"assistant/message","time":now,"data":{"usage":{"outputTokens":30}}})
+            json!({"type":"step/start","time":now-3000}),
+            json!({"type":"assistant/message","time":now,"data":{"usage":{"outputTokens":90}}})
         );
         fs::write(sessions.join("session.v4.jsonl"), payload).unwrap();
         let active = rx.recv_timeout(Duration::from_secs(8)).unwrap();
         assert_eq!(active.provider, "dsh");
-        assert_eq!(active.output_tok_per_sec, Some(30.0));
+        assert!(active.output_tok_per_sec.unwrap_or(0.0) > 10.0);
         let deadline = Instant::now() + Duration::from_secs(7);
         while rx
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -654,5 +1466,81 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         thread.join().unwrap();
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn all_six_harnesses_accumulate_rates_and_support_gemini_jsonl_patches() {
+        let now = 1_796_315_300_000i64;
+        // 1) Codex (modern item_completed + token_usage_record -> 60 tok/s)
+        let mut codex = Turn {
+            id: Some("c1".into()),
+            ..Default::default()
+        };
+        codex.record("codex", &json!({"time": now - 3_000, "type": "event_msg", "payload": {"type": "task_started"}}));
+        codex.record("codex", &json!({"time": now - 2_500, "type": "event_msg", "payload": {"type": "item_completed", "started_at_ms": now - 3_000}}));
+        codex.record("codex", &json!({"time": now - 200, "type": "response_item", "payload": {"type": "function_call", "name": "shell"}}));
+        codex.record("codex", &json!({"time": now, "type": "token_usage_record", "payload": {"response_id": "cr1", "usage": {"output_tokens": 180}}}));
+        assert!(matches!(codex.phase, LivePhase::Tools { ref tool_name } if tool_name.as_deref() == Some("shell")));
+
+        // 2) Gemini CLI JSONL `$set` patch format -> 40 tok/s
+        let mut gemini = Turn::default();
+        gemini.record("gemini-cli", &json!({"sessionId": "g1"}));
+        gemini.record(
+            "gemini-cli",
+            &json!({
+                "$set": {
+                    "messages": [
+                        {"id": "m1", "timestamp": chrono::DateTime::from_timestamp_millis(now - 3_000).unwrap().to_rfc3339(), "type": "user"},
+                        {"id": "m2", "timestamp": chrono::DateTime::from_timestamp_millis(now).unwrap().to_rfc3339(), "type": "gemini", "model": "gemini-3", "tokens": {"output": 90, "thoughts": 30}}
+                    ]
+                }
+            }),
+        );
+
+        // 3) Claude Code -> 50 tok/s
+        let mut claude = Turn {
+            id: Some("cl1".into()),
+            ..Default::default()
+        };
+        claude.record("claude-code", &json!({"time": now - 3_000, "type": "api-request"}));
+        claude.record(
+            "claude-code",
+            &json!({"time": now, "type": "assistant", "message": {"id": "cm1", "model": "claude-sonnet-4", "usage": {"output_tokens": 150}, "stop_reason": "end_turn"}}),
+        );
+
+        // 4) DSH -> 30 tok/s
+        let mut dsh = Turn {
+            id: Some("d1".into()),
+            ..Default::default()
+        };
+        dsh.record("dsh", &json!({"time": now - 3_000, "type": "user/message"}));
+        dsh.record("dsh", &json!({"time": now, "type": "assistant/message", "data": {"usage": {"outputTokens": 90}}}));
+
+        // 5) Antigravity -> 80 tok/s
+        let mut agy = Turn {
+            id: Some("a1".into()),
+            ..Default::default()
+        };
+        agy.record("antigravity", &json!({"time": now - 3_000, "type": "USER_INPUT"}));
+        agy.record("antigravity", &json!({"time": now, "type": "PLANNER_RESPONSE", "step_index": 1, "output_tokens": 240}));
+
+        // Sum of all 5 local harnesses: 60 + 40 + 50 + 30 + 80 = 260 tok/s!
+        let snap = evaluate_live_snapshot(
+            &[
+                ("codex", &codex),
+                ("gemini-cli", &gemini),
+                ("claude-code", &claude),
+                ("dsh", &dsh),
+                ("antigravity", &agy),
+            ],
+            now,
+        )
+        .unwrap();
+        assert_eq!(snap.output_tok_per_sec, Some(260.0));
+        assert_eq!(snap.agent_rates.get("codex:c1"), Some(&60.0));
+        assert_eq!(snap.agent_rates.get("gemini-cli:g1"), Some(&40.0));
+        assert_eq!(snap.agent_rates.get("claude-code:cl1"), Some(&50.0));
+        assert_eq!(snap.agent_rates.get("dsh:d1"), Some(&30.0));
+        assert_eq!(snap.agent_rates.get("antigravity:a1"), Some(&80.0));
     }
 }

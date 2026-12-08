@@ -1,5 +1,19 @@
 # Changelog
 
+## [3.0.0-beta.3] - 2026-12-08（测试版 / Pre-release）
+
+### 中文摘要
+- **全六源读写与备份安全闭环**：Claude Code / Gemini CLI 升级流式 `O(1)` 内存打包并统一导出/导入上限（单文件 1 GiB / 整包 4 GiB / 10,000 条会话 / 8 MiB 清单）；支持 Codex / DSH / OpenCode / Claude Code 三层后代树导出与项目入口「包含后代」开关精确生效；Claude Code / Gemini CLI 升级两阶段原子回收站（含跨进程文件锁与异常中断 `.purging-*` 自动重聚恢复）。
+- **跨来源共享项目目录保护与 Gemini 新格式**：项目目录删除保护覆盖其余全部 5 个来源（含 Antigravity 多根工作区及 Windows OS 文件身份 / Unicode 大小写折叠，保留 NTFS 区分大小写目录语义）；完整接入 Gemini CLI `.jsonl`（`$set` 补丁）与 Windows OS 级别名冲突拦截；Claude Code 主会话与子代理规范 ID 消歧并完整渲染 `tool_result`。
+- **实时测速、计费对账与液态玻璃交互**：补齐 Antigravity 本地实测速度与步骤级模型反查；修复 OpenCode SSE 并发会话漏计；整合 Agent Speed / CC Switch / `models.dev` 离线价格库并新增自定义模型参考价（`model-prices.sqlite`），UI 与 CSV 披露未定价覆盖率；悬浮球与托盘浮窗智能互斥并重做原生平滑拖拽；FTS5 全文搜索覆盖全六源（200 万字符上限）并上报索引清理异常。
+- **双仓库更新兼容**：在线更新器升级主仓库为 `HikiTanis/PrismDeck`，同时兼容旧仓库 `HikiTanis/ai-conversation-manager` 重定向与校验。详见 [v3.0.0-beta.3 双语发布说明](docs/releases/v3.0.0-beta.3.md)。
+
+### English Summary
+- **Hardened 6-Harness Backup, Restore & Trash**: Streaming O(1)-RAM exports with unified export/import limits (1 GiB/session, 4 GiB/package, 10,000 sessions, 8 MiB manifest); exact 3-level `includeDescendants` semantics across Codex, DSH, OpenCode, and Claude Code; two-phase atomic tree trash/restore/purge with cross-process lock and crash-interrupted `.purging-*` recovery.
+- **OS-Aware Cross-Provider Safety & Gemini JSONL**: Shared project-folder deletion checks all other 5 harnesses (including Antigravity multi-root workspaces and Windows OS directory identity / Unicode case-folding while preserving NTFS case-sensitive folders); full Gemini CLI `.jsonl` (`$set` patch) support and OS-aware alias conflict guard; Claude Code canonical subagent IDs and full `tool_result` display.
+- **Live Speed, Verifiable Billing & Liquid Glass UX**: Added Antigravity measured speed & step model attribution, fixed OpenCode SSE concurrent session merge, added offline Agent Speed / CC Switch / `models.dev` price catalogs + editable custom model reference prices (`model-prices.sqlite`) with CSV coverage disclosure, made Floating Orb HUD and Tray Popover mutually exclusive with smooth native dragging, and extended FTS5 search to all 6 harnesses (2M-char cap).
+- **Dual-Repository Updater Compatibility**: Targets `HikiTanis/PrismDeck` while staying compatible with legacy `HikiTanis/ai-conversation-manager`. See [v3.0.0-beta.3 release notes](docs/releases/v3.0.0-beta.3.md).
+
 ## 3.0.0-beta.2
 
 六来源实时测速、Codex 响应用量去重、OpenCode 会话导入与回收站、Windows 任务栏停靠与浮窗拖动。详见 [Beta 2 发布说明](docs/releases/v3.0.0-beta.2.md)。

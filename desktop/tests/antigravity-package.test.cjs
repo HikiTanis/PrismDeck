@@ -480,3 +480,47 @@ test('Antigravity desktop pages share a persistent snapshot and recheck source, 
   fs.unlinkSync(dbFile);
   assert.equal(call(source,'preview',{...request,projectId:unassigned.id}).ok,false);
 });
+
+test('Antigravity includeDescendants backs up full 3-level tree without project files, delete returns affectedIds, and empty destination restores all 3', t => {
+  const {work,source,destination,success} = isolatedBridge(t);
+  const workspace = path.join(work,'ag-tree-ws');
+  fs.mkdirSync(workspace);
+  const projectId = randomUUID();
+  const pId = randomUUID(), cId = randomUUID(), gId = randomUUID();
+  const index = new DatabaseSync(path.join(source,'conversation_summaries.db'));
+  const addNode = (id, parentId, title) => {
+    const db = new DatabaseSync(path.join(source,'conversations',id+'.db'));
+    db.exec('CREATE TABLE trajectory_meta(trajectory_id TEXT PRIMARY KEY, cascade_id TEXT); CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB);');
+    db.prepare('INSERT INTO trajectory_meta VALUES(?,?)').run(randomUUID(), id);
+    db.prepare('INSERT INTO steps VALUES(?,?,?)').run(0, 14, Buffer.from(title));
+    db.close();
+    index.prepare('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?)').run(
+      id, title, JSON.stringify([pathToFileURL(workspace).href]), projectId, parentId || '', 1, '2026-12-07T00:00:00Z', null);
+    index.prepare('INSERT INTO conversations_fts VALUES(?,?,?,?,?)').run(id, 0, title, title, '');
+    if (parentId) index.prepare('INSERT INTO conversation_parents VALUES(?,?)').run(id, parentId);
+  };
+  addNode(pId, '', 'AG Parent');
+  addNode(cId, pId, 'AG Child');
+  addNode(gId, cId, 'AG Grandchild');
+  index.close();
+
+  const plan = success(source,'planDelete',{ids:[pId], projectMode:'none', permanent:true});
+  const expectedIds = plan.sessions.map(s=>s.id).sort();
+  assert.deepEqual(expectedIds, [pId, cId, gId].sort());
+
+  const pkg = path.join(work,'ag-tree.agchat');
+  const backed = success(source,'backup',{ids:[pId], includeFiles:false, includeDescendants:true, output:pkg});
+  assert.equal(backed.count, 3);
+  assert.equal(backed.subagentCount, 2);
+  const info = success(source,'packageInfo',{package:pkg});
+  assert.equal(info.hasFiles, false);
+  assert.equal(info.mainCount, 1);
+  assert.equal(info.subagentCount, 2);
+
+  const deleted = success(source,'delete',{ids:[pId], projectMode:'none', permanent:true, token:plan.token});
+  assert.deepEqual([...deleted.affectedIds].sort(), expectedIds);
+
+  success(destination,'import',{package:pkg, map:false, restoreFiles:false});
+  const restored = success(destination,'list').projects.flatMap(p=>p.sessions);
+  assert.deepEqual(restored.map(s=>s.id).sort(), expectedIds);
+});

@@ -17,6 +17,9 @@ import type {
 } from "./types";
 
 export const gateway: Gateway = {
+  async saveReferencePrice(model, price) {
+    await invoke("save_reference_price", { model, price });
+  },
   async operate<T>(request: OperationRequest): Promise<T> {
     if (!isTauri())
       throw new Error("Open the desktop app to manage local data.");

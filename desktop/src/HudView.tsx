@@ -1,3 +1,4 @@
+import { useImmediateWindowDrag } from "./useWindowDrag";
 import {
   formatLiveRate,
   useLiveTelemetry,
@@ -25,9 +26,10 @@ export function HudView() {
 
   const currentProvider = (live?.provider || "opencode") as Provider;
   const speed = formatLiveRate(live);
+  const drag = useImmediateWindowDrag();
 
   return (
-    <div className="hud-shell" data-tauri-drag-region>
+    <div className="hud-shell" data-tauri-drag-region {...drag}>
       <div className="hud-top" data-tauri-drag-region>
         <div className="hud-brand" data-tauri-drag-region>
           <span

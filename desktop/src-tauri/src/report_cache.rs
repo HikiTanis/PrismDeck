@@ -103,8 +103,10 @@ mod tests {
             cache.get_or_build(key, request, false, || key).unwrap();
         }
         assert_eq!(*cache.get_or_build(0, request, false, || 5).unwrap(), 5);
+        // A later request must be distinguishable even on a coarse system clock.
+        let later = Instant::now() + Duration::from_millis(1);
         assert_eq!(
-            *cache.get_or_build(0, Instant::now(), false, || 6).unwrap(),
+            *cache.get_or_build(0, later, false, || 6).unwrap(),
             6
         );
     }

@@ -1,4 +1,5 @@
-use crate::harnesses::{default_home_for, estimate_api_cost_usd, open_sqlite_readonly_snapshot};
+use crate::pricing::{estimate_cost_and_cache_savings_usd, PriceContext};
+use crate::harnesses::{default_home_for, open_sqlite_readonly_snapshot};
 use crate::telemetry::MetricProvenance;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,7 @@ pub struct DailyProviderSlice {
     pub output_tokens: u64,
     pub input_tokens: u64,
     pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
     pub requests: usize,
     pub api_estimated_usd: f64,
 }
@@ -44,6 +46,7 @@ pub struct DailyHistoryPoint {
     pub output_tokens: u64,
     pub input_tokens: u64,
     pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
     pub requests: usize,
     pub unpriced_requests: usize,
     pub api_estimated_usd: f64,
@@ -69,10 +72,14 @@ pub struct EffortBreakdownRow {
 pub struct ModelBreakdownRow {
     pub model: String,
     pub providers: Vec<String>,
+    pub reference_price: Option<crate::reference_prices::ReferencePrice>,
+    pub reference_requests: usize,
+    pub unpriced_requests: usize,
     pub requests: usize,
     pub output_tokens: u64,
     pub input_tokens: u64,
     pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
     pub avg_tok_per_sec: Option<f64>,
     pub api_estimated_usd: Option<f64>,
 }
@@ -108,12 +115,15 @@ pub struct UsageHistoryReport {
     pub total_output_tokens: u64,
     pub total_input_tokens: u64,
     pub total_cache_read_tokens: u64,
+    pub total_cache_write_tokens: u64,
     pub total_requests: usize,
     pub active_days: usize,
     pub peak_input_day: Option<String>,
     pub avg_tok_per_sec: Option<f64>,
+    pub peak_tok_per_sec: Option<f64>,
     pub speed_provenance: MetricProvenance,
     pub total_api_estimated_usd: f64,
+    pub total_cache_saved_usd: f64,
     pub daily_avg_usd: f64,
     pub unpriced_requests: usize,
     pub output_delta_pct: Option<f64>,
@@ -136,8 +146,10 @@ pub struct LiveTickPoint {
     pub tool_count: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct RawEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    response_key: Option<String>,
     date: NaiveDate,
     timestamp_ms: i64,
     provider: String,
@@ -148,8 +160,13 @@ struct RawEvent {
     input_tokens: u64,
     output_tokens: u64,
     cache_read_tokens: u64,
+    cache_write_tokens: u64,
     api_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_saved_usd: Option<f64>,
     tok_per_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    measured_duration_ms: Option<u64>,
 }
 
 pub fn infer_effort(model: &str, explicit_effort: Option<&str>, has_thinking: bool) -> String {
@@ -211,14 +228,16 @@ fn date_from_epoch_ms_local(ms: i64) -> Option<NaiveDate> {
         .map(|dt| dt.with_timezone(&Local).date_naive())
 }
 
-fn collect_antigravity_events(path: &Path, out: &mut Vec<RawEvent>) {
+fn collect_antigravity_events(path: &Path, out: &mut Vec<RawEvent>) -> bool {
     let Some(sid) = antigravity_session_id(path) else {
-        return;
+        return false;
     };
     let Ok(file) = fs::File::open(path) else {
-        return;
+        return false;
     };
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
+    let mut step_models = crate::antigravity_models::StepModels::default();
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { return false };
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -232,26 +251,21 @@ fn collect_antigravity_events(path: &Path, out: &mut Vec<RawEvent>) {
         else {
             continue;
         };
-        let uncached_in = v.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
-        let out_tok = v.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
-        let cache_r = v
-            .get("cache_read_tokens")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        let total_in = uncached_in + cache_r;
-        let model = v
-            .get("model")
-            .and_then(|s| s.as_str())
-            .unwrap_or("antigravity")
-            .to_string();
+        let Some((total_in, out_tok, cache_r, cache_w)) = crate::harnesses::antigravity_usage(&v) else { continue };
+        let model = step_models.name(path, &v).unwrap_or("antigravity").to_owned();
         let has_think = v
             .get("thinking")
             .and_then(|s| s.as_str())
             .map(|s| !s.is_empty())
             .unwrap_or(false);
         let effort = infer_effort(&model, None, has_think);
-        let api_usd = estimate_api_cost_usd(&model, total_in, out_tok, cache_r, 0);
+        let priced = estimate_cost_and_cache_savings_usd(&model, total_in, out_tok, cache_r, cache_w, PriceContext::at(Some(timestamp_ms)));
+        let measured_duration_ms = step_models.duration_ms(path, &v);
+        let tok_per_sec = measured_duration_ms.and_then(|ms| {
+            (out_tok > 0 && ms > 0).then(|| ((out_tok as f64 * 1000.0 / ms as f64) * 10.0).round() / 10.0)
+        });
         out.push(RawEvent {
+            response_key: v["step_index"].as_u64().map(|n| format!("agy:{sid}:{n}")),
             date,
             timestamp_ms,
             provider: "antigravity".into(),
@@ -262,29 +276,35 @@ fn collect_antigravity_events(path: &Path, out: &mut Vec<RawEvent>) {
             input_tokens: total_in,
             output_tokens: out_tok,
             cache_read_tokens: cache_r,
-            api_usd,
-            tok_per_sec: None,
+            cache_write_tokens: cache_w,
+            api_usd: priced.map(|(c, _)| c),
+            cache_saved_usd: priced.map(|(_, s)| s),
+            tok_per_sec,
+            measured_duration_ms,
         });
     }
+    step_models.complete()
 }
 
-fn collect_dsh_events(path: &Path, out: &mut Vec<RawEvent>) {
-    let Ok(detail) = crate::dsh_log::parse_detail(path) else { return };
-    for call in detail.model_calls {
+fn collect_dsh_events(path: &Path, out: &mut Vec<RawEvent>) -> bool {
+    let Ok((detail,keys)) = crate::dsh_log::parse_with_keys(path) else { return false };
+    for (call,(response_key, cache_saved_usd)) in detail.model_calls.into_iter().zip(keys) {
         let Some((date,timestamp_ms)) = event_time(&call.timestamp) else { continue };
-        out.push(RawEvent { date, timestamp_ms, provider: "dsh".into(), session_id: detail.summary.session_id.clone(),
+        out.push(RawEvent {
+            response_key, date, timestamp_ms, provider: "dsh".into(), session_id: detail.summary.session_id.clone(),
             parent_id: detail.summary.parent_id.clone(), model: call.model.unwrap_or_else(|| "dsh".into()), effort: "unrecorded".into(),
-            input_tokens: call.input_tokens, output_tokens: call.output_tokens, cache_read_tokens: call.cache_read_tokens,
-            api_usd: call.api_estimated_usd, tok_per_sec: call.tok_per_sec });
+            input_tokens: call.input_tokens, output_tokens: call.output_tokens, cache_read_tokens: call.cache_read_tokens, cache_write_tokens: call.cache_write_tokens,
+            api_usd: call.api_estimated_usd, cache_saved_usd, tok_per_sec: call.tok_per_sec, measured_duration_ms: call.duration_ms });
     }
+    true
 }
 
-fn collect_opencode_events(db_path: &Path, out: &mut Vec<RawEvent>) {
+fn collect_opencode_events(db_path: &Path, out: &mut Vec<RawEvent>) -> bool {
     if !db_path.is_file() {
-        return;
+        return false;
     }
     let Ok(snap) = open_sqlite_readonly_snapshot(db_path) else {
-        return;
+        return false;
     };
     let mut parent_by_sid: HashMap<String, String> = HashMap::new();
     if let Ok(mut ps) = snap
@@ -303,7 +323,7 @@ fn collect_opencode_events(db_path: &Path, out: &mut Vec<RawEvent>) {
         .conn
         .prepare("SELECT session_id, time_created, data FROM message")
     else {
-        return;
+        return false;
     };
     let Ok(rows) = stmt.query_map([], |r| {
         Ok((
@@ -312,9 +332,10 @@ fn collect_opencode_events(db_path: &Path, out: &mut Vec<RawEvent>) {
             r.get::<_, String>(2)?,
         ))
     }) else {
-        return;
+        return false;
     };
-    for (sid, created_ms, raw) in rows.flatten() {
+    for row in rows {
+        let Ok((sid,created_ms,raw)) = row else { return false };
         let Ok(v) = serde_json::from_str::<Value>(&raw) else {
             continue;
         };
@@ -325,7 +346,8 @@ fn collect_opencode_events(db_path: &Path, out: &mut Vec<RawEvent>) {
             .pointer("/time/created")
             .and_then(|n| n.as_i64())
             .unwrap_or(created_ms);
-        let Some(date) = date_from_epoch_ms_local(t_created) else {
+        let end_ms = v.pointer("/time/completed").and_then(Value::as_i64).unwrap_or(t_created);
+        let Some(date) = date_from_epoch_ms_local(end_ms) else {
             continue;
         };
         let t_completed = v.pointer("/time/completed").and_then(|n| n.as_i64());
@@ -349,28 +371,30 @@ fn collect_opencode_events(db_path: &Path, out: &mut Vec<RawEvent>) {
             .pointer("/tokens/reasoning")
             .and_then(|n| n.as_u64())
             .unwrap_or(0);
-        let total_in = uncached_in + cache_r;
+        let total_in = uncached_in + cache_r + cache_w;
+        let out_tok = out_tok + reason_tok;
+        if total_in == 0 && out_tok == 0 { continue; }
         let model = v
             .get("modelID")
             .and_then(|s| s.as_str())
             .unwrap_or("opencode")
             .to_string();
         let rec_cost = v.get("cost").and_then(|n| n.as_f64()).filter(|c| *c > 0.0);
-        let api_usd =
-            rec_cost.or_else(|| estimate_api_cost_usd(&model, total_in, out_tok, cache_r, cache_w));
-        let tps = t_completed.and_then(|e| {
-            let dur = e.saturating_sub(t_created);
-            if dur >= 150 && out_tok > 0 {
-                Some(((out_tok as f64 / (dur as f64 / 1000.0)) * 10.0).round() / 10.0)
-            } else {
-                None
-            }
+        let priced = estimate_cost_and_cache_savings_usd(&model, total_in, out_tok, cache_r, cache_w, PriceContext::at(Some(end_ms)).with_provider(v["providerID"].as_str()));
+        let api_usd = rec_cost.or_else(|| priced.map(|(c, _)| c));
+        let measured_duration_ms = t_completed.and_then(|e| {
+            let dur = e.checked_sub(t_created)?;
+            ((0..=900_000).contains(&dur) && out_tok > 0).then(|| dur.max(500) as u64)
+        });
+        let tps = measured_duration_ms.map(|dur| {
+            ((out_tok as f64 / (dur as f64 / 1000.0)) * 10.0).round() / 10.0
         });
         let effort = infer_effort(&model, None, reason_tok > 0);
         let parent_id = parent_by_sid.get(&sid).cloned();
         out.push(RawEvent {
+            response_key: None,
             date,
-            timestamp_ms: t_created,
+            timestamp_ms: end_ms,
             provider: "opencode".into(),
             session_id: sid,
             parent_id,
@@ -379,37 +403,84 @@ fn collect_opencode_events(db_path: &Path, out: &mut Vec<RawEvent>) {
             input_tokens: total_in,
             output_tokens: out_tok,
             cache_read_tokens: cache_r,
+            cache_write_tokens: cache_w,
             api_usd,
+            cache_saved_usd: priced.map(|(_, s)| s),
             tok_per_sec: tps,
+            measured_duration_ms,
         });
     }
+    true
 }
 
-fn collect_codex_events(p: &Path, out: &mut Vec<RawEvent>) {
-    let Ok(file) = crate::codex_log::open(p) else { return };
+fn collect_codex_events(p: &Path, out: &mut Vec<RawEvent>) -> bool {
+    let Ok(file) = crate::codex_log::open(p) else { return false };
     let mut sid = p
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
     let mut parent_id: Option<String> = None;
-    let mut model = "gpt-5-codex".to_string();
+    let mut model = "unknown".to_owned();
+    let mut model_provider = None;
     let mut explicit_effort: Option<String> = None;
+    let mut scope = crate::codex_log::RolloutScope::default();
     let mut codex_usage = crate::codex_log::Usage::default();
     let mut prev_ts_ms: Option<i64> = None;
+    let mut streaming = false;
 
-    let mut reader = BufReader::new(file);
+    let extract_fast_ts = |prefix: &str| -> Option<i64> {
+        let marker = "\"timestamp\":\"";
+        let start = prefix.find(marker)? + marker.len();
+        let rest = &prefix[start..];
+        let end = rest.find('"')?;
+        DateTime::parse_from_rfc3339(&rest[..end])
+            .ok()
+            .map(|dt| dt.timestamp_millis())
+    };
+
+    let mut reader = BufReader::with_capacity(128 * 1024, file);
     let mut line = String::new();
     loop {
         line.clear();
         match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => return true,
+            Err(_) => return false,
             Ok(_) => {}
         }
-        // Large tool output records usually carry no usage. Escaped JSON keys
-        // and values still go through the regular parser.
-        if !line.contains("token_count") && !line.contains("token_usage_record")
+        // Fast path for compact rollout envelopes: track input/output timestamps without
+        // JSON-parsing multi-megabyte tool results.
+        let prefix_len = line.floor_char_boundary(line.len().min(280));
+        let prefix = &line[..prefix_len];
+        if let Some(end) = prefix.find("\"payload\":{") {
+            if prefix[..end].ends_with("\"type\":\"response_item\",") {
+                let tail = &prefix[end..];
+                let is_input = tail.contains("_output\"")
+                    || (tail.contains("\"type\":\"message\"")
+                        && (tail.contains("\"role\":\"user\"")
+                            || tail.contains("\"role\":\"developer\"")
+                            || tail.contains("\"role\":\"system\"")));
+                let is_output = tail.contains("\"type\":\"reasoning\"")
+                    || tail.contains("_call\"")
+                    || (tail.contains("\"type\":\"message\"")
+                        && tail.contains("\"role\":\"assistant\""));
+                if is_input && !streaming {
+                    if let Some(ts) = extract_fast_ts(prefix) {
+                        prev_ts_ms = Some(ts);
+                    }
+                } else if is_output {
+                    streaming = true;
+                }
+                continue;
+            }
+        }
+        if !line.contains("token_count")
+            && !line.contains("token_usage_record")
             && !line.contains("turn_context")
             && !line.contains("session_meta")
+            && !line.contains("task_started")
+            && !line.contains("user_message")
+            && !line.contains("task_complete")
+            && !line.contains("turn_aborted")
             && !line.contains("\\u")
         {
             continue;
@@ -424,17 +495,74 @@ fn collect_codex_events(p: &Path, out: &mut Vec<RawEvent>) {
             .ok()
             .map(|dt| dt.timestamp_millis());
 
+        if !scope.accepts(&v, ts_ms) { continue; }
         if typ == "session_meta" {
+            model_provider = pl["model_provider"].as_str().map(str::to_owned);
             if let Some(id) = pl.get("id").and_then(|s| s.as_str()) {
                 sid = id.to_string();
             }
             if let Some(pid) = pl
                 .pointer("/source/subagent/thread_spawn/parent_thread_id")
+                .or_else(|| pl.get("parent_thread_id"))
                 .or_else(|| pl.get("parent_id"))
                 .and_then(|s| s.as_str())
                 .filter(|s| !s.trim().is_empty())
             {
                 parent_id = Some(pid.to_string());
+            }
+        } else if typ == "event_msg" {
+            match pl["type"].as_str().unwrap_or("") {
+                "task_started" | "user_message" => {
+                    if !streaming {
+                        prev_ts_ms = ts_ms;
+                    }
+                }
+                "task_complete" | "turn_aborted" => {
+                    prev_ts_ms = None;
+                    streaming = false;
+                }
+                "token_count" => {
+                    if let Some(last_u) = codex_usage.event(&v, None) {
+                        let Some((date, timestamp_ms)) = event_time(ts_str) else {continue;};
+                        let in_tok = last_u.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
+                        let out_tok = last_u.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
+                        let cache_r = last_u.get("cached_input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
+                        let cache_w = last_u["cache_write_input_tokens"].as_u64().unwrap_or(0);
+                        let reason_tok = last_u.get("reasoning_output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
+                        let measured_duration_ms = match (prev_ts_ms, ts_ms) {
+                            (Some(a), Some(b)) if b >= a && b - a <= 900_000 && out_tok > 0 => Some((b - a).max(500) as u64),
+                            _ => None,
+                        };
+                        let tps = measured_duration_ms.map(|ms| ((out_tok as f64 * 1000.0 / ms as f64) * 10.0).round() / 10.0);
+                        prev_ts_ms = ts_ms;
+                        streaming = false;
+                        let effort = infer_effort(&model, explicit_effort.as_deref(), reason_tok > 0);
+                        let priced = estimate_cost_and_cache_savings_usd(&model, in_tok, out_tok, cache_r, cache_w, PriceContext::at(ts_ms).with_provider(model_provider.as_deref()));
+                        out.push(RawEvent {
+                            response_key: pl.pointer("/info/total_token_usage/total_tokens").and_then(Value::as_u64)
+                                .map(|n| format!("legacy:{sid}:{n}")),
+                            date,
+                            timestamp_ms,
+                            provider: "codex".into(),
+                            session_id: sid.clone(),
+                            parent_id: parent_id.clone(),
+                            model: model.clone(),
+                            effort,
+                            input_tokens: in_tok,
+                            output_tokens: out_tok,
+                            cache_read_tokens: cache_r,
+                            cache_write_tokens: cache_w,
+                            api_usd: priced.map(|(c, _)| c),
+                            cache_saved_usd: priced.map(|(_, s)| s),
+                            tok_per_sec: tps,
+                            measured_duration_ms,
+                        });
+                    } else if streaming {
+                        prev_ts_ms = ts_ms;
+                        streaming = false;
+                    }
+                }
+                _ => {}
             }
         } else if typ == "turn_context" {
             if let Some(m) = pl.get("model").and_then(|s| s.as_str()) {
@@ -448,8 +576,10 @@ fn collect_codex_events(p: &Path, out: &mut Vec<RawEvent>) {
             {
                 explicit_effort = Some(eff.to_string());
             }
-            prev_ts_ms = ts_ms;
-        } else if let Some(last_u) = codex_usage.event(&v,Some(&sid)) {
+            if prev_ts_ms.is_none() {
+                prev_ts_ms = ts_ms;
+            }
+        } else if let Some(last_u) = codex_usage.event(&v, None) {
             let Some((date, timestamp_ms)) = event_time(ts_str) else {continue;};
             let in_tok = last_u
                 .get("input_tokens")
@@ -463,25 +593,31 @@ fn collect_codex_events(p: &Path, out: &mut Vec<RawEvent>) {
                 .get("cached_input_tokens")
                 .and_then(|n| n.as_u64())
                 .unwrap_or(0);
+            let cache_w = last_u["cache_write_input_tokens"].as_u64().unwrap_or(0);
             let reason_tok = last_u
                 .get("reasoning_output_tokens")
                 .and_then(|n| n.as_u64())
                 .unwrap_or(0);
-            let tps = match (prev_ts_ms, ts_ms) {
-                (Some(a), Some(b)) if b > a && out_tok >= 20 => {
-                    let secs = (b - a) as f64 / 1000.0;
-                    if secs >= 0.4 && secs <= 300.0 {
-                        Some(((out_tok as f64 / secs) * 10.0).round() / 10.0)
-                    } else {
-                        None
-                    }
+            let measured_duration_ms = match (prev_ts_ms, ts_ms) {
+                (Some(a), Some(b)) if b >= a && b - a <= 900_000 && out_tok > 0 => {
+                    Some((b - a).max(500) as u64)
                 }
                 _ => None,
             };
+            let tps = measured_duration_ms
+                .map(|ms| ((out_tok as f64 * 1000.0 / ms as f64) * 10.0).round() / 10.0);
             prev_ts_ms = ts_ms;
+            streaming = false;
             let effort = infer_effort(&model, explicit_effort.as_deref(), reason_tok > 0);
-            let api_usd = estimate_api_cost_usd(&model, in_tok, out_tok, cache_r, 0);
+            let priced = estimate_cost_and_cache_savings_usd(&model, in_tok, out_tok, cache_r, cache_w, PriceContext::at(ts_ms).with_provider(model_provider.as_deref()));
             out.push(RawEvent {
+                response_key: if typ == "token_usage_record" {
+                    Some(pl["response_id"].as_str().map(str::to_owned).unwrap_or_else(||
+                        format!("codex:{}:{timestamp_ms}", pl["thread_id"].as_str().unwrap_or(&sid))))
+                } else {
+                    pl.pointer("/info/total_token_usage/total_tokens").and_then(Value::as_u64)
+                        .map(|n| format!("legacy:{sid}:{n}"))
+                },
                 date,
                 timestamp_ms,
                 provider: "codex".into(),
@@ -492,22 +628,27 @@ fn collect_codex_events(p: &Path, out: &mut Vec<RawEvent>) {
                 input_tokens: in_tok,
                 output_tokens: out_tok,
                 cache_read_tokens: cache_r,
-                api_usd,
+                cache_write_tokens: cache_w,
+                api_usd: priced.map(|(c, _)| c),
+                cache_saved_usd: priced.map(|(_, s)| s),
                 tok_per_sec: tps,
+                measured_duration_ms,
             });
         }
     }
 }
 
-fn collect_claude_code_events(p: &Path, out: &mut Vec<RawEvent>) {
-    let Ok(file) = fs::File::open(p) else { return };
+fn collect_claude_code_events(p: &Path, out: &mut Vec<RawEvent>) -> bool {
+    let Ok(file) = fs::File::open(p) else { return false };
     let mut message_positions = HashMap::<String, usize>::new();
+    let mut pending_start_ms: Option<i64> = None;
     let sid = p
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
     let mut parent_id: Option<String> = None;
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else { return false };
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -521,7 +662,16 @@ fn collect_claude_code_events(p: &Path, out: &mut Vec<RawEvent>) {
                 parent_id = Some(pid.to_string());
             }
         }
-        if v.get("type").and_then(|s| s.as_str()) != Some("assistant") {
+        let kind = v.get("type").and_then(|s| s.as_str()).unwrap_or("");
+        if kind == "api-request" || kind == "user" {
+            if let Some((_, ts)) = v.get("timestamp").and_then(|s| s.as_str()).and_then(event_time) {
+                if kind == "api-request" || pending_start_ms.is_none() {
+                    pending_start_ms = Some(ts);
+                }
+            }
+            continue;
+        }
+        if kind != "assistant" {
             continue;
         }
         let Some(usage) = v.pointer("/message/usage") else {
@@ -550,7 +700,7 @@ fn collect_claude_code_events(p: &Path, out: &mut Vec<RawEvent>) {
             .get("cache_creation_input_tokens")
             .and_then(|n| n.as_u64())
             .unwrap_or(0);
-        let total_in = uncached_in + cache_r;
+        let total_in = uncached_in + cache_r + cache_w;
         let model = v
             .pointer("/message/model")
             .and_then(|s| s.as_str())
@@ -565,8 +715,29 @@ fn collect_claude_code_events(p: &Path, out: &mut Vec<RawEvent>) {
             })
             .unwrap_or(false);
         let effort = infer_effort(&model, None, has_think);
-        let api_usd = estimate_api_cost_usd(&model, total_in, out_tok, cache_r, cache_w);
+        let priced = estimate_cost_and_cache_savings_usd(&model, total_in, out_tok, cache_r, cache_w, PriceContext::claude(Some(timestamp_ms), usage));
+        let stop_final = v.pointer("/message/stop_reason").is_some_and(|r| !r.is_null());
+        let start_ms = if let Some(id) = v.pointer("/message/id").and_then(Value::as_str) {
+            if let Some(&pos) = message_positions.get(id) {
+                out[pos].measured_duration_ms.map(|d| out[pos].timestamp_ms - d as i64).or(pending_start_ms)
+            } else {
+                pending_start_ms.take()
+            }
+        } else {
+            pending_start_ms.take()
+        };
+        let measured_duration_ms = if stop_final && out_tok > 0 {
+            start_ms
+                .and_then(|s| timestamp_ms.checked_sub(s))
+                .filter(|d| (0..=900_000).contains(d))
+                .map(|d| d.max(500) as u64)
+        } else {
+            None
+        };
+        let tok_per_sec = measured_duration_ms
+            .map(|ms| ((out_tok as f64 * 1000.0 / ms as f64) * 10.0).round() / 10.0);
         let event = RawEvent {
+            response_key: v.pointer("/message/id").and_then(Value::as_str).map(|id| format!("claude:{id}")),
             date,
             timestamp_ms,
             provider: "claude-code".into(),
@@ -577,8 +748,11 @@ fn collect_claude_code_events(p: &Path, out: &mut Vec<RawEvent>) {
             input_tokens: total_in,
             output_tokens: out_tok,
             cache_read_tokens: cache_r,
-            api_usd,
-            tok_per_sec: None,
+            cache_write_tokens: cache_w,
+            api_usd: priced.map(|(c, _)| c),
+            cache_saved_usd: priced.map(|(_, s)| s),
+            tok_per_sec,
+            measured_duration_ms,
         };
         if let Some(id) = v.pointer("/message/id").and_then(Value::as_str) {
             if let Some(&pos) = message_positions.get(id) {
@@ -589,15 +763,11 @@ fn collect_claude_code_events(p: &Path, out: &mut Vec<RawEvent>) {
         }
         out.push(event);
     }
+    true
 }
 
-fn collect_gemini_cli_events(p: &Path, out: &mut Vec<RawEvent>) {
-    let Ok(raw) = fs::read_to_string(p) else {
-        return;
-    };
-    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
-        return;
-    };
+fn collect_gemini_cli_events(p: &Path, out: &mut Vec<RawEvent>) -> bool {
+    let Ok(val) = crate::telemetry::gemini_document(p) else { return false };
     let sid = val
         .get("sessionId")
         .and_then(|s| s.as_str())
@@ -608,10 +778,16 @@ fn collect_gemini_cli_events(p: &Path, out: &mut Vec<RawEvent>) {
                 .unwrap_or_default()
         });
     let Some(msgs) = val.get("messages").and_then(|m| m.as_array()) else {
-        return;
+        return false;
     };
+    let mut pending_start_ms: Option<i64> = None;
     for m in msgs {
-        if m.get("type").and_then(|s| s.as_str()) != Some("gemini") {
+        let mtype = m.get("type").and_then(|s| s.as_str()).unwrap_or("");
+        if mtype == "user" {
+            pending_start_ms = m.get("timestamp").and_then(|s| s.as_str()).and_then(event_time).map(|(_, ts)| ts);
+            continue;
+        }
+        if mtype != "gemini" {
             continue;
         }
         let Some((date, timestamp_ms)) = m
@@ -626,7 +802,8 @@ fn collect_gemini_cli_events(p: &Path, out: &mut Vec<RawEvent>) {
             .and_then(|s| s.as_str())
             .unwrap_or("gemini-cli")
             .to_string();
-        let toks = m.get("tokens");
+        let Some(toks) = m.get("tokens").filter(|v| v.is_object()) else { continue };
+        let toks = Some(toks);
         let in_tok = toks
             .and_then(|t| t.get("input"))
             .and_then(|n| n.as_u64())
@@ -643,9 +820,20 @@ fn collect_gemini_cli_events(p: &Path, out: &mut Vec<RawEvent>) {
             .and_then(|t| t.get("thoughts"))
             .and_then(|n| n.as_u64())
             .unwrap_or(0);
+        let in_tok = in_tok + toks.and_then(|t| t["tool"].as_u64()).unwrap_or(0);
+        let out_tok = out_tok + thoughts;
+        let measured_duration_ms = pending_start_ms
+            .take()
+            .and_then(|s| timestamp_ms.checked_sub(s))
+            .filter(|d| (0..=900_000).contains(d) && out_tok > 0)
+            .map(|d| d.max(500) as u64);
+        let tok_per_sec = measured_duration_ms
+            .map(|ms| ((out_tok as f64 * 1000.0 / ms as f64) * 10.0).round() / 10.0);
+        pending_start_ms = Some(timestamp_ms);
         let effort = infer_effort(&model, None, thoughts > 0);
-        let api_usd = estimate_api_cost_usd(&model, in_tok, out_tok + thoughts, cache_r, 0);
+        let priced = estimate_cost_and_cache_savings_usd(&model, in_tok, out_tok, cache_r, 0, PriceContext::at(Some(timestamp_ms)));
         out.push(RawEvent {
+            response_key: m["id"].as_str().map(|id| format!("gemini:{sid}:{id}")),
             date,
             timestamp_ms,
             provider: "gemini-cli".into(),
@@ -656,10 +844,14 @@ fn collect_gemini_cli_events(p: &Path, out: &mut Vec<RawEvent>) {
             input_tokens: in_tok,
             output_tokens: out_tok,
             cache_read_tokens: cache_r,
-            api_usd,
-            tok_per_sec: None,
+            cache_write_tokens: 0,
+            api_usd: priced.map(|(c, _)| c),
+            cache_saved_usd: priced.map(|(_, s)| s),
+            tok_per_sec,
+            measured_duration_ms,
         });
     }
+    true
 }
 
 fn antigravity_session_id(path: &Path) -> Option<String> {
@@ -699,7 +891,7 @@ pub(crate) fn history_paths(provider: &str, home: &Path) -> Vec<PathBuf> {
         .flat_map(|dir| WalkDir::new(dir).max_depth(depth).into_iter().flatten())
         .filter(|entry| {
             entry.file_type().is_file()
-                && (entry.path().extension().and_then(|e| e.to_str()) == Some(extension) || provider == "dsh" || provider=="codex" && crate::codex_log::accepts(entry.path()))
+                && (entry.path().extension().and_then(|e| e.to_str()) == Some(extension) || provider == "gemini-cli" && entry.path().extension().is_some_and(|e| e=="jsonl") || provider == "dsh" || provider=="codex" && crate::codex_log::accepts(entry.path()))
                 && (provider != "dsh" || matches!(entry.file_name().to_str(), Some("session.v4.jsonl" | "session.v4.jsonl.zstd")))
                 && (provider != "gemini-cli"
                     || entry
@@ -720,15 +912,77 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
 }
 
 struct CachedHistoryFile {
-    stamp: (FileStamp, Option<FileStamp>),
+    stamp: SourceStamp,
     events: Arc<Vec<RawEvent>>,
 }
 
 // Cache usage metadata only. A changed log is reparsed and replaces its previous contribution.
 #[derive(Default)]
 pub struct HistoryFileCache {
+    pub reference_prices: crate::reference_prices::Prices,
     providers: HashMap<&'static str, HashMap<PathBuf, CachedHistoryFile>>,
+    disk_path: Option<PathBuf>,
 }
+impl HistoryFileCache {
+    pub fn with_disk(path: PathBuf) -> Self {
+        Self { disk_path: Some(path), ..Self::default() }
+    }
+}
+
+// Open lazily so a disabled monitor never creates the database.
+fn open_usage_cache(path: &Path) -> Option<rusqlite::Connection> {
+    fs::create_dir_all(path.parent()?).ok()?;
+    let db = rusqlite::Connection::open(path).ok()?;
+    db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS history_v1 (
+        provider TEXT NOT NULL, path TEXT NOT NULL, stamp TEXT NOT NULL, events BLOB NOT NULL,
+        PRIMARY KEY(provider,path)
+    )").ok()?;
+    Some(db)
+}
+
+pub(crate) type SourceStamp = (FileStamp, Option<FileStamp>, Option<FileStamp>);
+
+fn stamp_key(stamp: SourceStamp) -> Option<String> {
+    fn key((size, modified): FileStamp) -> Option<String> {
+        let nanos = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos();
+        Some(format!("{size}:{nanos}"))
+    }
+    Some(format!("price-{}-5:{}:{}:{}", crate::pricing::catalog_version(), key(stamp.0)?, stamp.1.and_then(key).unwrap_or_default(), stamp.2.and_then(key).unwrap_or_default()))
+}
+
+fn read_cached(db: &rusqlite::Connection, provider: &str, path: &Path, stamp: SourceStamp) -> Option<Vec<RawEvent>> {
+    let blob: Vec<u8> = db.query_row(
+        "SELECT events FROM history_v1 WHERE provider=?1 AND path=?2 AND stamp=?3",
+        rusqlite::params![provider, path.to_str()?, stamp_key(stamp)?], |r| r.get(0)
+    ).ok()?;
+    let mut events: Vec<RawEvent> = serde_json::from_slice(&blob).ok()?;
+    for event in &mut events {
+        event.date = date_from_epoch_ms_local(event.timestamp_ms)?;
+    }
+    Some(events)
+}
+
+pub(crate) fn source_stamp(provider: &str, path: &Path) -> Option<SourceStamp> {
+    let database = (provider == "antigravity").then(|| crate::antigravity_models::database_for(path)).flatten();
+    let wal = if provider == "opencode" { Some(path.with_extension("db-wal")) }
+              else { database.as_ref().map(|p| p.with_extension("db-wal")) };
+    Some((file_stamp(path)?, database.as_deref().and_then(file_stamp), wal.as_deref().and_then(file_stamp)))
+}
+
+fn parse_history_file(provider: &str, path: &Path) -> (bool, Vec<RawEvent>) {
+    let mut events = Vec::new();
+    let complete = match provider {
+        "antigravity" => collect_antigravity_events(path, &mut events),
+        "opencode" => collect_opencode_events(path, &mut events),
+        "dsh" => collect_dsh_events(path, &mut events),
+        "codex" => collect_codex_events(path, &mut events),
+        "claude-code" => collect_claude_code_events(path, &mut events),
+        "gemini-cli" => collect_gemini_cli_events(path, &mut events),
+        _ => unreachable!(),
+    };
+    (complete,events)
+}
+
 type HistorySources = Vec<(PathBuf, Arc<Vec<RawEvent>>)>;
 
 fn historical_sources(
@@ -752,49 +1006,93 @@ fn historical_sources(
         {
             continue;
         }
-        let paths = history_paths(provider, &home_for(provider));
+        let mut paths = history_paths(provider, &home_for(provider));
+        if provider == "codex" { paths.sort_unstable(); }
         if provider == "antigravity" {
             ag_ids.extend(paths.iter().filter_map(|p| antigravity_session_id(p)));
             if filter == "gemini-cli" {
                 continue;
             }
         }
+        let mut disk = cache.disk_path.as_deref().and_then(open_usage_cache);
         let files = cache.providers.entry(provider).or_default();
         let mut previous = std::mem::take(files);
-        for path in paths {
-            let Some(meta) = file_stamp(&path) else {
-                continue;
-            };
-            let wal_path = (provider == "opencode").then(|| path.with_extension("db-wal"));
-            let stamp = (meta, wal_path.as_deref().and_then(file_stamp));
-            let cached = previous.remove(&path).filter(|c| c.stamp == stamp);
-            let entry = cached.unwrap_or_else(|| {
-                let mut events = Vec::new();
-                match provider {
-                    "antigravity" => collect_antigravity_events(&path, &mut events),
-                    "opencode" => collect_opencode_events(&path, &mut events),
-                    "dsh" => collect_dsh_events(&path, &mut events),
-                    "codex" => collect_codex_events(&path, &mut events),
-                    "claude-code" => collect_claude_code_events(&path, &mut events),
-                    "gemini-cli" => collect_gemini_cli_events(&path, &mut events),
-                    _ => unreachable!(),
-                }
-                CachedHistoryFile {
-                    stamp,
-                    events: Arc::new(events),
-                }
-            });
-            if provider != "gemini-cli"
-                || !entry
-                    .events
-                    .first()
-                    .is_some_and(|e| ag_ids.contains(&e.session_id))
-            {
-                sources.push((path.clone(), Arc::clone(&entry.events)));
+        let mut missing = Vec::new();
+        let mut transient = HashMap::new();
+        for path in &paths {
+            let Some(stamp) = source_stamp(provider, path) else { continue };
+            if let Some(entry) = previous.remove(path).filter(|entry| entry.stamp == stamp) {
+                files.insert(path.clone(), entry);
+            } else if let Some(events) = disk.as_ref().and_then(|db| read_cached(db, provider, path, stamp)) {
+                files.insert(path.clone(), CachedHistoryFile { stamp, events: Arc::new(events) });
+            } else {
+                missing.push((path, stamp));
             }
-            // Retry transient SQLite snapshot failures on the next history request.
-            if provider != "opencode" || !entry.events.is_empty() {
-                files.insert(path, entry);
+        }
+        // Decode independent files concurrently on cold starts. Publish in traversal order
+        // below, so the owner of a duplicate response does not depend on thread timing.
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(4);
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        let parsed = std::thread::scope(|scope| {
+            let mut workers_out = Vec::new();
+            for _ in 0..workers.min(missing.len()) {
+                workers_out.push(scope.spawn(|| {
+                    let mut batch = Vec::new();
+                    while let Some(&(path, stamp)) = missing.get(cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        let (complete, events) = parse_history_file(provider, path);
+                        batch.push((path, stamp, complete && source_stamp(provider,path) == Some(stamp), events));
+                    }
+                    batch
+                }));
+            }
+            workers_out.into_iter().flat_map(|w| w.join().expect("history reader failed")).collect::<Vec<_>>()
+        });
+        if !parsed.is_empty() {
+            let tx = disk.as_mut().and_then(|db| db.transaction().ok());
+            for (path,stamp,stable,events) in parsed {
+                if !stable {
+                    transient.insert(path, Arc::new(events));
+                    continue;
+                }
+                if let (Some(tx),Some(name),Some(key),Ok(blob)) = (&tx,path.to_str(),stamp_key(stamp),serde_json::to_vec(&events)) {
+                    let _ = tx.execute("INSERT OR REPLACE INTO history_v1 VALUES(?1,?2,?3,?4)",
+                        rusqlite::params![provider,name,key,blob]);
+                }
+                files.insert(path.clone(), CachedHistoryFile {stamp,events:Arc::new(events)});
+            }
+            if let Some(tx) = tx { let _ = tx.commit(); }
+        }
+        if let Some(db) = disk.as_mut() {
+            let live_paths: HashSet<&str> = paths.iter().filter_map(|p| p.to_str()).collect();
+            let stale: Vec<String> = db
+                .prepare("SELECT path FROM history_v1 WHERE provider = ?1")
+                .ok()
+                .and_then(|mut stmt| {
+                    stmt.query_map([provider], |r| r.get::<_, String>(0))
+                        .ok()
+                        .map(|rows| {
+                            rows.flatten()
+                                .filter(|p| !live_paths.contains(p.as_str()))
+                                .collect()
+                        })
+                })
+                .unwrap_or_default();
+            if !stale.is_empty() {
+                if let Ok(tx) = db.transaction() {
+                    for old in stale {
+                        let _ = tx.execute(
+                            "DELETE FROM history_v1 WHERE provider = ?1 AND path = ?2",
+                            rusqlite::params![provider, old],
+                        );
+                    }
+                    let _ = tx.commit();
+                }
+            }
+        }
+        for path in &paths {
+            let Some(events) = files.get(path).map(|c| &c.events).or_else(|| transient.get(path)) else { continue };
+            if provider != "gemini-cli" || !events.first().is_some_and(|e| ag_ids.contains(&e.session_id)) {
+                sources.push((path.clone(),Arc::clone(events)));
             }
         }
     }
@@ -847,22 +1145,29 @@ pub fn build_usage_history(
     let mut today_out = 0u64;
     let mut today_in = 0u64;
     let mut prev_out = 0u64;
-    let mut prev_speed_sum = 0.0f64;
-    let mut prev_speed_cnt = 0usize;
+    let mut prev_measured_out = 0u128;
+    let mut prev_measured_ms = 0u128;
+
+    fn weighted_speed(measured_out: u128, measured_ms: u128) -> Option<f64> {
+        (measured_out > 0 && measured_ms > 0)
+            .then(|| ((measured_out as f64 * 1000.0 / measured_ms as f64) * 10.0).round() / 10.0)
+    }
 
     #[derive(Default)]
     struct DayAcc {
         out: u64,
         inp: u64,
         cache: u64,
+        writes: u64,
         reqs: usize,
         unpriced: usize,
         usd: f64,
-        speed_sum: f64,
-        speed_cnt: usize,
+        cache_saved_usd: f64,
+        measured_out: u128,
+        measured_ms: u128,
         speed_peak: f64,
-        by_prov: BTreeMap<String, (u64, u64, u64, usize, f64)>,
-        by_model: BTreeMap<String, (usize, u64, f64, usize, f64, bool)>,
+        by_prov: BTreeMap<String, (u64, u64, u64, usize, f64, u64)>,
+        by_model: BTreeMap<String, (usize, u64, u128, u128, f64, bool)>,
     }
 
     let mut days_map: BTreeMap<NaiveDate, DayAcc> = BTreeMap::new();
@@ -874,26 +1179,44 @@ pub fn build_usage_history(
         }
     }
 
-    let mut effort_map: HashMap<String, (usize, u64, f64, usize)> = HashMap::new();
+    let mut effort_map: HashMap<String, (usize, u64, u128, u128)> = HashMap::new();
     let mut model_map: BTreeMap<
         String,
-        (HashSet<String>, usize, u64, u64, u64, f64, usize, f64, bool),
+        (HashSet<String>, usize, u64, u64, u64, u128, u128, f64, bool, u64),
     > = BTreeMap::new();
 
+    let references = &cache.reference_prices;
+    let mut coverage: HashMap<&str, (usize, usize)> = HashMap::new();
+    let mut claimed_responses = HashSet::new();
     let mut agent_totals: HashMap<(&str, &str), AgentTreeItem> = HashMap::new();
     for (path, ev) in sources
         .iter()
         .flat_map(|(path, records)| records.iter().map(move |ev| (path, ev)))
     {
+        if ev.response_key.as_deref().is_some_and(|key| !claimed_responses.insert(key)) {
+            continue;
+        }
+        let timed_pair = ev
+            .measured_duration_ms
+            .filter(|&ms| ms > 0 && ev.output_tokens > 0)
+            .map(|ms| (u128::from(ev.output_tokens), u128::from(ms)))
+            .or_else(|| {
+                ev.tok_per_sec
+                    .filter(|&s| s > 0.0 && ev.output_tokens > 0)
+                    .map(|s| {
+                        let ms = ((ev.output_tokens as f64 * 1000.0 / s).round() as u128).max(500);
+                        (u128::from(ev.output_tokens), ms)
+                    })
+            });
         if ev.date == today {
             today_out += ev.output_tokens;
             today_in += ev.input_tokens;
         }
         if ev.date >= prev_start && ev.date <= prev_end {
             prev_out += ev.output_tokens;
-            if let Some(s) = ev.tok_per_sec {
-                prev_speed_sum += s;
-                prev_speed_cnt += 1;
+            if let Some((mo, mm)) = timed_pair {
+                prev_measured_out += mo;
+                prev_measured_ms += mm;
             }
         }
         if ev.date < start_date || ev.date > end_date {
@@ -929,38 +1252,72 @@ pub fn build_usage_history(
             agent.model = Some(ev.model.clone());
             agent.effort.clone_from(&ev.effort);
         }
+        let custom_ref = references.get(&ev.model.to_ascii_lowercase());
+        let api_usd = ev.api_usd.or_else(|| {
+            custom_ref.map(|p| {
+                p.cost(
+                    ev.input_tokens,
+                    ev.output_tokens,
+                    ev.cache_read_tokens,
+                    ev.cache_write_tokens,
+                )
+            })
+        });
+        let cache_saved = ev.cache_saved_usd.or_else(|| {
+            if ev.api_usd.is_none() {
+                custom_ref.map(|p| {
+                    if p.input > p.cache_read && ev.cache_read_tokens > 0 {
+                        ev.cache_read_tokens as f64 * (p.input - p.cache_read) / 1_000_000.0
+                    } else {
+                        0.0
+                    }
+                })
+            } else {
+                None
+            }
+        });
+        if ev.api_usd.is_none() {
+            let (custom, missing) = coverage.entry(&ev.model).or_default();
+            if api_usd.is_some() { *custom += 1; } else { *missing += 1; }
+        }
         let d_acc = days_map.entry(ev.date).or_default();
         d_acc.out += ev.output_tokens;
         d_acc.inp += ev.input_tokens;
+        d_acc.writes += ev.cache_write_tokens;
         d_acc.cache += ev.cache_read_tokens;
         d_acc.reqs += 1;
-        if let Some(c) = ev.api_usd {
+        if let Some(c) = api_usd {
             d_acc.usd += c;
         } else {
             d_acc.unpriced += 1;
         }
-        if let Some(s) = ev.tok_per_sec {
-            d_acc.speed_sum += s;
-            d_acc.speed_cnt += 1;
-            if s > d_acc.speed_peak {
-                d_acc.speed_peak = s;
+        if let Some(saved) = cache_saved {
+            d_acc.cache_saved_usd += saved;
+        }
+        if let Some((mo, mm)) = timed_pair {
+            d_acc.measured_out += mo;
+            d_acc.measured_ms += mm;
+            let rate = mo as f64 * 1000.0 / mm as f64;
+            if rate > d_acc.speed_peak {
+                d_acc.speed_peak = rate;
             }
         }
         let p_slot = d_acc.by_prov.entry(ev.provider.clone()).or_default();
         p_slot.0 += ev.output_tokens;
         p_slot.1 += ev.input_tokens;
         p_slot.2 += ev.cache_read_tokens;
+        p_slot.5 += ev.cache_write_tokens;
         p_slot.3 += 1;
-        p_slot.4 += ev.api_usd.unwrap_or(0.0);
+        p_slot.4 += api_usd.unwrap_or(0.0);
 
         let m_slot = d_acc.by_model.entry(ev.model.clone()).or_default();
         m_slot.0 += 1;
         m_slot.1 += ev.output_tokens;
-        if let Some(s) = ev.tok_per_sec {
-            m_slot.2 += s;
-            m_slot.3 += 1;
+        if let Some((mo, mm)) = timed_pair {
+            m_slot.2 += mo;
+            m_slot.3 += mm;
         }
-        if let Some(c) = ev.api_usd {
+        if let Some(c) = api_usd {
             m_slot.4 += c;
             m_slot.5 = true;
         }
@@ -968,9 +1325,9 @@ pub fn build_usage_history(
         let eff = effort_map.entry(ev.effort.clone()).or_default();
         eff.0 += 1;
         eff.1 += ev.output_tokens;
-        if let Some(s) = ev.tok_per_sec {
-            eff.2 += s;
-            eff.3 += 1;
+        if let Some((mo, mm)) = timed_pair {
+            eff.2 += mo;
+            eff.3 += mm;
         }
 
         let gm = model_map.entry(ev.model.clone()).or_default();
@@ -978,12 +1335,13 @@ pub fn build_usage_history(
         gm.1 += 1;
         gm.2 += ev.output_tokens;
         gm.3 += ev.input_tokens;
+        gm.9 += ev.cache_write_tokens;
         gm.4 += ev.cache_read_tokens;
-        if let Some(s) = ev.tok_per_sec {
-            gm.5 += s;
-            gm.6 += 1;
+        if let Some((mo, mm)) = timed_pair {
+            gm.5 += mo;
+            gm.6 += mm;
         }
-        if let Some(c) = ev.api_usd {
+        if let Some(c) = api_usd {
             gm.7 += c;
             gm.8 = true;
         }
@@ -995,11 +1353,13 @@ pub fn build_usage_history(
     let mut total_reqs = 0usize;
     let mut unpriced_reqs = 0usize;
     let mut total_usd = 0.0f64;
+    let mut total_cache_saved_usd = 0.0f64;
     let mut active_days = 0usize;
     let mut peak_in = 0u64;
     let mut peak_day: Option<String> = None;
-    let mut speed_sum = 0.0f64;
-    let mut speed_cnt = 0usize;
+    let mut total_measured_out = 0u128;
+    let mut total_measured_ms = 0u128;
+    let mut period_peak_speed = 0.0f64;
 
     let mut daily = Vec::with_capacity(days_map.len());
     for (date, acc) in days_map {
@@ -1009,6 +1369,7 @@ pub fn build_usage_history(
         total_reqs += acc.reqs;
         unpriced_reqs += acc.unpriced;
         total_usd += acc.usd;
+        total_cache_saved_usd += acc.cache_saved_usd;
         if acc.reqs > 0 {
             active_days += 1;
         }
@@ -1016,17 +1377,21 @@ pub fn build_usage_history(
             peak_in = acc.inp;
             peak_day = Some(format!("{}/{}", date.month(), date.day()));
         }
-        speed_sum += acc.speed_sum;
-        speed_cnt += acc.speed_cnt;
+        total_measured_out += acc.measured_out;
+        total_measured_ms += acc.measured_ms;
+        if acc.speed_peak > period_peak_speed {
+            period_peak_speed = acc.speed_peak;
+        }
 
         let by_provider: Vec<DailyProviderSlice> = acc
             .by_prov
             .into_iter()
-            .map(|(provider, (o, i, c, r, u))| DailyProviderSlice {
+            .map(|(provider, (o, i, c, r, u, w))| DailyProviderSlice {
                 provider,
                 output_tokens: o,
                 input_tokens: i,
                 cache_read_tokens: c,
+                cache_write_tokens: w,
                 requests: r,
                 api_estimated_usd: (u * 100.0).round() / 100.0,
             })
@@ -1036,7 +1401,7 @@ pub fn build_usage_history(
             .by_model
             .into_iter()
             .map(
-                |(model, (reqs, out_t, s_sum, s_cnt, usd, has_price))| DailyModelSlice {
+                |(model, (reqs, out_t, mo, mm, usd, has_price))| DailyModelSlice {
                     model,
                     requests: reqs,
                     output_tokens: out_t,
@@ -1045,11 +1410,7 @@ pub fn build_usage_history(
                     } else {
                         0.0
                     },
-                    avg_tok_per_sec: if s_cnt > 0 {
-                        Some(((s_sum / s_cnt as f64) * 10.0).round() / 10.0)
-                    } else {
-                        None
-                    },
+                    avg_tok_per_sec: weighted_speed(mo, mm),
                     api_estimated_usd: if has_price {
                         Some((usd * 100.0).round() / 100.0)
                     } else {
@@ -1068,14 +1429,11 @@ pub fn build_usage_history(
             output_tokens: acc.out,
             input_tokens: acc.inp,
             cache_read_tokens: acc.cache,
+            cache_write_tokens: acc.writes,
             requests: acc.reqs,
             unpriced_requests: acc.unpriced,
             api_estimated_usd: (acc.usd * 100.0).round() / 100.0,
-            avg_tok_per_sec: if acc.speed_cnt > 0 {
-                Some(((acc.speed_sum / acc.speed_cnt as f64) * 10.0).round() / 10.0)
-            } else {
-                None
-            },
+            avg_tok_per_sec: weighted_speed(acc.measured_out, acc.measured_ms),
             peak_tok_per_sec: if acc.speed_peak > 0.0 {
                 Some((acc.speed_peak * 10.0).round() / 10.0)
             } else {
@@ -1098,7 +1456,7 @@ pub fn build_usage_history(
     let efforts: Vec<EffortBreakdownRow> = effort_order
         .into_iter()
         .map(|(level, label)| {
-            let (reqs, out_t, s_sum, s_cnt) = effort_map.get(level).copied().unwrap_or_default();
+            let (reqs, out_t, mo, mm) = effort_map.get(level).copied().unwrap_or_default();
             EffortBreakdownRow {
                 level: level.into(),
                 label: label.into(),
@@ -1109,11 +1467,7 @@ pub fn build_usage_history(
                 },
                 requests: reqs,
                 output_tokens: out_t,
-                avg_tok_per_sec: if s_cnt > 0 {
-                    Some(((s_sum / s_cnt as f64) * 10.0).round() / 10.0)
-                } else {
-                    None
-                },
+                avg_tok_per_sec: weighted_speed(mo, mm),
             }
         })
         .collect();
@@ -1121,21 +1475,21 @@ pub fn build_usage_history(
     let mut models: Vec<ModelBreakdownRow> = model_map
         .into_iter()
         .map(
-            |(model, (provs, reqs, out_t, in_t, cache_t, s_sum, s_cnt, usd, priced))| {
+            |(model, (provs, reqs, out_t, in_t, cache_t, mo, mm, usd, priced, writes))| {
                 let mut providers: Vec<String> = provs.into_iter().collect();
                 providers.sort();
+                let (reference_requests, unpriced_requests) = coverage.get(model.as_str()).copied().unwrap_or_default();
                 ModelBreakdownRow {
+                    reference_requests, unpriced_requests,
+                    reference_price: references.get(&model.to_ascii_lowercase()).copied(),
                     model,
                     providers,
                     requests: reqs,
                     output_tokens: out_t,
                     input_tokens: in_t,
                     cache_read_tokens: cache_t,
-                    avg_tok_per_sec: if s_cnt > 0 {
-                        Some(((s_sum / s_cnt as f64) * 10.0).round() / 10.0)
-                    } else {
-                        None
-                    },
+                    cache_write_tokens: writes,
+                    avg_tok_per_sec: weighted_speed(mo, mm),
                     api_estimated_usd: if priced {
                         Some((usd * 100.0).round() / 100.0)
                     } else {
@@ -1147,24 +1501,16 @@ pub fn build_usage_history(
         .collect();
     models.sort_by(|a, b| b.output_tokens.cmp(&a.output_tokens));
 
-    let avg_speed = if speed_cnt > 0 {
-        Some(((speed_sum / speed_cnt as f64) * 10.0).round() / 10.0)
-    } else {
-        None
-    };
+    let avg_speed = weighted_speed(total_measured_out, total_measured_ms);
+    let peak_speed = (period_peak_speed > 0.0).then(|| (period_peak_speed * 10.0).round() / 10.0);
     let output_delta = if prev_out > 0 {
         Some((((total_out as f64 - prev_out as f64) / prev_out as f64) * 1000.0).round() / 10.0)
     } else {
         None
     };
-    let speed_delta = match (avg_speed, prev_speed_cnt > 0) {
-        (Some(cur), true) => {
-            let prev = prev_speed_sum / prev_speed_cnt as f64;
-            if prev > 0.0 {
-                Some((((cur - prev) / prev) * 1000.0).round() / 10.0)
-            } else {
-                None
-            }
+    let speed_delta = match (avg_speed, weighted_speed(prev_measured_out, prev_measured_ms)) {
+        (Some(cur), Some(prev)) if prev > 0.0 => {
+            Some((((cur - prev) / prev) * 1000.0).round() / 10.0)
         }
         _ => None,
     };
@@ -1212,23 +1558,26 @@ pub fn build_usage_history(
 
     UsageHistoryReport {
         range_key: range_key.to_string(),
-        start_date: start_date.format("%Y/%m/%d").to_string(),
-        end_date: end_date.format("%Y/%m/%d").to_string(),
+        start_date: start_date.format("%Y-%m-%d").to_string(),
+        end_date: end_date.format("%Y-%m-%d").to_string(),
         day_count,
         provider_filter: provider_filter.to_string(),
         total_output_tokens: total_out,
         total_input_tokens: total_in,
         total_cache_read_tokens: total_cache,
+        total_cache_write_tokens: daily.iter().map(|d| d.cache_write_tokens).sum(),
         total_requests: total_reqs,
         active_days,
         peak_input_day: peak_day,
         avg_tok_per_sec: avg_speed,
+        peak_tok_per_sec: peak_speed,
         speed_provenance: if avg_speed.is_some() {
-            MetricProvenance::Estimated
+            MetricProvenance::Measured
         } else {
             MetricProvenance::Unavailable
         },
         total_api_estimated_usd: (total_usd * 100.0).round() / 100.0,
+        total_cache_saved_usd: (total_cache_saved_usd * 100.0).round() / 100.0,
         daily_avg_usd: if active_days > 0 {
             ((total_usd / active_days as f64) * 100.0).round() / 100.0
         } else {
@@ -1249,6 +1598,102 @@ pub fn build_usage_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_history_deduplicates_rollouts_across_restarts() {
+        let dir = std::env::temp_dir().join(format!("prism-history-restart-{}", crate::telemetry::now_ms()));
+        let logs = dir.join("sessions");
+        fs::create_dir_all(&logs).unwrap();
+        let db = dir.join("usage.sqlite");
+        let homes = HashMap::from([("codex".into(), dir.to_string_lossy().into_owned())]);
+        let time = Utc::now().to_rfc3339();
+        let meta = |id, ordinal| serde_json::json!({"timestamp":time,"type":"session_meta","payload":{"id":id,"subagent_history_start_ordinal":ordinal}});
+        let usage = |key, ordinal, output| serde_json::json!({"timestamp":time,"type":"token_usage_record","ordinal":ordinal,"payload":{"response_id":key,"thread_id":"owner","usage":{"output_tokens":output}}});
+        let write = |name: &str, rows: &[Value]| fs::write(logs.join(name),
+            rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        write("a.jsonl", &[meta("child", 5), meta("copied", 1), usage("inherited", 3, 100), usage("r1", 6, 7)]);
+        write("b.jsonl", &[meta("owner", 0), usage("r1", 2, 7), usage("r2", 3, 9)]);
+        let scan = || build_usage_history(&homes, "today", "codex", &[], &mut HistoryFileCache::with_disk(db.clone()));
+        for _ in 0..2 {
+            let report = scan();
+            assert_eq!((report.total_requests, report.total_output_tokens), (2, 16));
+        }
+        fs::remove_file(logs.join("b.jsonl")).unwrap();
+        assert_eq!(scan().total_output_tokens, 7);
+        write("a.jsonl", &[meta("child", 5), usage("edited", 8, 18)]);
+        assert_eq!(scan().total_output_tokens, 18);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_model_price_can_be_set_and_removed_without_reparsing_history() {
+        use crate::reference_prices::{load, save, ReferencePrice};
+        let dir = std::env::temp_dir().join(format!("prism-price-history-{}", crate::telemetry::now_ms()));
+        let logs = dir.join("sessions");
+        fs::create_dir_all(&logs).unwrap();
+        let stamp = Utc::now().to_rfc3339();
+        let rows = [
+            serde_json::json!({"timestamp":stamp,"type":"turn_context","payload":{"model":"codex-auto-review"}}),
+            serde_json::json!({"timestamp":stamp,"type":"token_usage_record","payload":{"response_id":"r","usage":{"input_tokens":1000000,"cached_input_tokens":500000,"output_tokens":100000}}}),
+        ];
+        fs::write(logs.join("row.jsonl"),rows.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        let homes = HashMap::from([("codex".into(), dir.to_string_lossy().into_owned())]);
+        let mut cache = HistoryFileCache::default();
+        let prefs = dir.join("references.sqlite");
+        let scan = |cache: &mut HistoryFileCache| build_usage_history(&homes,"today","codex",&[],cache);
+        assert_eq!(scan(&mut cache).unpriced_requests, 1);
+        let rate = ReferencePrice { input: 2.0, output: 4.0, cache_read: 0.5, cache_write: 3.0 };
+        save(&prefs, "CODEX-AUTO-REVIEW", Some(rate)).unwrap();
+        cache.reference_prices = load(&prefs).unwrap();
+        let report = scan(&mut cache);
+        assert_eq!((report.unpriced_requests,report.models[0].reference_requests,report.total_api_estimated_usd),(0,1,1.65));
+        save(&prefs, "codex-auto-review", None).unwrap();
+        cache.reference_prices = load(&prefs).unwrap();
+        assert_eq!(scan(&mut cache).unpriced_requests, 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "reads real Codex rollouts, requires a dedicated benchmark cache path"]
+    fn benchmark_local_codex_restart() {
+        let db = PathBuf::from(std::env::var_os("PRISM_BENCH_DB").unwrap());
+        for phase in ["first", "restart"] {
+            let start = std::time::Instant::now();
+            let report = build_usage_history(&HashMap::new(), "all", "codex", &[],
+                &mut HistoryFileCache::with_disk(db.clone()));
+            eprintln!("{phase} {:?}: {} requests, {} in, {} out", start.elapsed(),
+                report.total_requests, report.total_input_tokens, report.total_output_tokens);
+        }
+    }
+
+    #[test]
+    #[ignore = "reads local usage ledgers and logs for an explicit cutoff"]
+    fn reconcile_six_local_sources() {
+        let cutoff: NaiveDate = std::env::var("PRISM_AUDIT_END").unwrap().parse().unwrap();
+        let report = build_usage_history(&HashMap::new(),"all","all",&[],&mut HistoryFileCache::default());
+        for model in &report.models { eprintln!("coverage {:?}: {}, {:?}", model.model, model.requests, (model.api_estimated_usd, &model.providers, model.unpriced_requests)); }
+        let mut totals = BTreeMap::new();
+        for day in report.daily.into_iter().filter(|d| d.date <= cutoff.to_string()) {
+            if day.date == cutoff.to_string() { eprintln!("local cutoff day {}: requests {}, input {}, output {}, read {}, write {}", day.date,day.requests,day.input_tokens,day.output_tokens,day.cache_read_tokens,day.cache_write_tokens); }
+            if day.date == cutoff.to_string() {
+                eprintln!("USD {:.2}, {} unpriced; by provider {:?}; models {:?}", day.api_estimated_usd, day.unpriced_requests, day.by_provider, day.top_models);
+            }
+            for slice in day.by_provider {
+                let row = totals.entry(slice.provider).or_insert((0u64,0u64,0usize));
+                row.0 += slice.input_tokens; row.1 += slice.output_tokens; row.2 += slice.requests;
+            }
+        }
+        eprintln!("PrismDeck {totals:?}");
+    }
+
+    #[test]
+    fn terminal_antigravity_errors_retain_billed_usage() {
+        let mut row = serde_json::json!({"type":"PLANNER_RESPONSE","status":"ERROR",
+            "input_tokens":12,"cache_read_tokens":100,"cache_write_tokens":3,"output_tokens":7});
+        assert_eq!(crate::harnesses::antigravity_usage(&row), Some((115,7,100,3)));
+        row["status"] = "GENERATING".into();
+        assert!(crate::harnesses::antigravity_usage(&row).is_none());
+    }
 
     #[test]
     fn effort_inference_matches_model_tiers() {

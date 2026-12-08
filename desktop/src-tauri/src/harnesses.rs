@@ -3,10 +3,12 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::SystemTime,
 };
 use walkdir::WalkDir;
 
@@ -55,6 +57,8 @@ pub struct NativeSession {
     pub bytes: u64,
     pub source: String,
     pub compressed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_roots: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -350,56 +354,6 @@ pub fn discover_harnesses(custom_homes: &HashMap<String, String>) -> Vec<Harness
         .collect()
 }
 
-/// Public API list-price estimator (USD per 1M tokens: input, output, cache_read, cache_write).
-/// Returns None for local/custom/unlisted models so we never fabricate misleading numbers.
-pub fn estimate_api_cost_usd(
-    model: &str,
-    input_tokens: u64,
-    output_tokens: u64,
-    cache_read_tokens: u64,
-    cache_write_tokens: u64,
-) -> Option<f64> {
-    let m = model.trim().to_ascii_lowercase();
-    if m.is_empty() || m.contains("local") || m.contains("ollama") || m.contains("ninfer") {
-        return None;
-    }
-    let (in_per_m, out_per_m, cache_r_per_m, cache_w_per_m) = if m.contains("claude-opus") || m.contains("opus-4") {
-        (15.0, 75.0, 1.5, 18.75)
-    } else if m.contains("claude-sonnet") || m.contains("sonnet-4") || m.contains("sonnet-3") {
-        (3.0, 15.0, 0.30, 3.75)
-    } else if m.contains("claude-haiku") || m.contains("haiku") {
-        (0.80, 4.0, 0.08, 1.0)
-    } else if m.contains("gpt-5") || m.contains("codex") {
-        (1.75, 14.0, 0.175, 1.75)
-    } else if m.contains("o3-mini") || m.contains("o4-mini") {
-        (1.10, 4.40, 0.275, 1.10)
-    } else if m.contains("o3") || m.contains("o1") {
-        (10.0, 40.0, 2.50, 10.0)
-    } else if m.contains("gpt-4o-mini") {
-        (0.15, 0.60, 0.075, 0.15)
-    } else if m.contains("gpt-4o") || m.contains("gpt-4.1") {
-        (2.50, 10.0, 1.25, 2.50)
-    } else if m.contains("gemini-2.5-flash") || m.contains("gemini-3-flash") || m.contains("flash") {
-        (0.30, 2.50, 0.075, 0.30)
-    } else if m.contains("gemini-2.5-pro") || m.contains("gemini-3") || m.contains("gemini-4") || m.contains("gemini") {
-        (1.25, 10.0, 0.3125, 1.25)
-    } else if m.contains("deepseek-reasoner") || m.contains("deepseek-r1") {
-        (0.55, 2.19, 0.14, 0.55)
-    } else if m.contains("deepseek") {
-        (0.27, 1.10, 0.07, 0.27)
-    } else {
-        return None;
-    };
-
-    // Uncached input tokens (avoid double-charging if provider's input_tokens already includes cache_read)
-    let billable_input = input_tokens.saturating_sub(cache_read_tokens);
-    let cost = (billable_input as f64 / 1_000_000.0) * in_per_m
-        + (output_tokens as f64 / 1_000_000.0) * out_per_m
-        + (cache_read_tokens as f64 / 1_000_000.0) * cache_r_per_m
-        + (cache_write_tokens as f64 / 1_000_000.0) * cache_w_per_m;
-    Some((cost * 1_000_000.0).round() / 1_000_000.0)
-}
-
 pub fn format_epoch_ms(ms: i64) -> String {
     let secs = ms / 1000;
     let nanos = ((ms % 1000).max(0) as u32) * 1_000_000;
@@ -540,10 +494,14 @@ fn read_opencode_catalog(home: &Path) -> Result<NativeCatalog, String> {
         } else {
             (String::new(), "OpenCode".to_string())
         };
-        let key = if !proj_id.is_empty() {
+        let key = if !proj_path.is_empty() {
+            if !proj_id.is_empty() {
+                format!("{proj_id}::{proj_path}")
+            } else {
+                proj_path.clone()
+            }
+        } else if !proj_id.is_empty() {
             proj_id.clone()
-        } else if !proj_path.is_empty() {
-            proj_path.clone()
         } else {
             "opencode-default".to_string()
         };
@@ -570,6 +528,7 @@ fn read_opencode_catalog(home: &Path) -> Result<NativeCatalog, String> {
             bytes: approx_bytes,
             source: "OpenCode".to_string(),
             compressed: false,
+            workspace_roots: Vec::new(),
         });
     }
 
@@ -608,15 +567,21 @@ fn read_claude_code_catalog(home: &Path) -> Result<NativeCatalog, String> {
         let Ok(file) = fs::File::open(p) else { continue };
         let reader = BufReader::new(file);
 
-        let mut session_id = p
+        let file_stem = p
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
+        let mut raw_session_id = file_stem.clone();
         let mut cwd = String::new();
         let mut title = String::new();
         let mut updated = String::new();
-        let mut is_sidechain = p.to_string_lossy().contains("subagents");
-        let mut parent_id: Option<String> = None;
+        let in_subagents_dir = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|n| n.to_str())
+            == Some("subagents");
+        let mut is_sidechain = in_subagents_dir;
+        let mut parent_uuid: Option<String> = None;
 
         for line in reader.lines().take(120).flatten() {
             let Ok(v) = serde_json::from_str::<Value>(&line) else {
@@ -624,7 +589,7 @@ fn read_claude_code_catalog(home: &Path) -> Result<NativeCatalog, String> {
             };
             if let Some(sid) = v.get("sessionId").and_then(|s| s.as_str()) {
                 if !sid.is_empty() {
-                    session_id = sid.to_string();
+                    raw_session_id = sid.to_string();
                 }
             }
             if cwd.is_empty() {
@@ -635,10 +600,10 @@ fn read_claude_code_catalog(home: &Path) -> Result<NativeCatalog, String> {
             if v.get("isSidechain").and_then(|b| b.as_bool()) == Some(true) {
                 is_sidechain = true;
             }
-            if parent_id.is_none() {
+            if parent_uuid.is_none() {
                 if let Some(pid) = v.get("parentUuid").and_then(|s| s.as_str()) {
-                    if is_sidechain && !pid.is_empty() {
-                        parent_id = Some(pid.to_string());
+                    if !pid.is_empty() {
+                        parent_uuid = Some(pid.to_string());
                     }
                 }
             }
@@ -655,6 +620,28 @@ fn read_claude_code_catalog(home: &Path) -> Result<NativeCatalog, String> {
                 }
             }
         }
+
+        // Prevent main/subagent ID collisions when Claude Code subagents inherit their parent's sessionId.
+        let (session_id, parent_id) = if is_sidechain {
+            let pid = if !raw_session_id.is_empty() && raw_session_id != file_stem {
+                Some(raw_session_id.clone())
+            } else {
+                parent_uuid
+            };
+            let canonical = if !raw_session_id.is_empty()
+                && !file_stem.is_empty()
+                && raw_session_id != file_stem
+            {
+                format!("{raw_session_id}::subagent::{file_stem}")
+            } else if !file_stem.is_empty() {
+                file_stem.clone()
+            } else {
+                raw_session_id.clone()
+            };
+            (canonical, pid)
+        } else {
+            (raw_session_id, None)
+        };
 
         if updated.is_empty() {
             if let Ok(mtime) = meta.modified() {
@@ -691,6 +678,7 @@ fn read_claude_code_catalog(home: &Path) -> Result<NativeCatalog, String> {
             bytes: meta.len(),
             source: "Claude Code".to_string(),
             compressed: false,
+            workspace_roots: Vec::new(),
         });
     }
 
@@ -710,34 +698,23 @@ fn read_gemini_cli_catalog(home: &Path) -> Result<NativeCatalog, String> {
     let mut warnings = Vec::new();
     let mut projects_map: BTreeMap<String, NativeProject> = BTreeMap::new();
 
-    // Load optional ~/.gemini/projects.json mapping if parent has it
-    let mut hash_to_path: HashMap<String, String> = HashMap::new();
-    if let Some(gemini_root) = home.parent() {
-        let proj_json = gemini_root.join("projects.json");
-        if let Ok(raw) = fs::read_to_string(&proj_json) {
-            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                if let Some(obj) = val.get("projects").and_then(|v| v.as_object()) {
-                    for (path_key, alias_val) in obj {
-                        if let Some(alias) = alias_val.as_str() {
-                            hash_to_path.insert(alias.to_string(), path_key.clone());
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let mut registry = match crate::gemini_projects::GeminiProjects::read(home) {
+        Ok(registry) => registry,
+        Err(e) => { warnings.push(e); Default::default() }
+    };
 
     for entry in WalkDir::new(home).max_depth(3).into_iter().flatten() {
         let p = entry.path();
-        if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("json") {
+        if !p.is_file()
+            || !matches!(p.extension().and_then(|e| e.to_str()), Some("json" | "jsonl"))
+        {
             continue;
         }
         if p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()) != Some("chats") {
             continue;
         }
         let Ok(meta) = fs::metadata(p) else { continue };
-        let Ok(raw) = fs::read_to_string(p) else { continue };
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        let Ok(val) = crate::telemetry::gemini_document(p) else {
             warnings.push(format!("无法解析 Gemini CLI 会话: {}", p.display()));
             continue;
         };
@@ -756,10 +733,11 @@ fn read_gemini_cli_catalog(home: &Path) -> Result<NativeCatalog, String> {
             .and_then(|d| d.file_name())
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "gemini-cli".to_string());
-        let project_path = hash_to_path
-            .get(&folder_key)
-            .cloned()
-            .unwrap_or_default();
+        let project_path = match registry.lookup(home, &folder_key) {
+            Ok(Some((_, project))) => project.to_owned(),
+            Ok(None) => String::new(),
+            Err(e) => { if !warnings.contains(&e) { warnings.push(e); } String::new() }
+        };
         let messages = val
             .get("messages")
             .and_then(|m| m.as_array())
@@ -809,6 +787,7 @@ fn read_gemini_cli_catalog(home: &Path) -> Result<NativeCatalog, String> {
             bytes: meta.len(),
             source: "Gemini CLI".to_string(),
             compressed: false,
+            workspace_roots: Vec::new(),
         });
     }
 
@@ -822,6 +801,18 @@ fn read_gemini_cli_catalog(home: &Path) -> Result<NativeCatalog, String> {
         projects: projects_map.into_values().collect(),
         warnings,
     })
+}
+
+/// Legacy transcript exports omit status. Newer ones contain unfinished steps too.
+pub fn antigravity_usage(row: &Value) -> Option<(u64,u64,u64,u64)> {
+    if row["type"] != "PLANNER_RESPONSE" || matches!(row["status"].as_str(), Some("PENDING" | "RUNNING" | "GENERATING" | "WAITING" | "QUEUED")) {
+        return None;
+    }
+    let read = row["cache_read_tokens"].as_u64().unwrap_or(0);
+    let write = row["cache_write_tokens"].as_u64().unwrap_or(0);
+    let input = row["input_tokens"].as_u64().unwrap_or(0) + read + write;
+    let output = row["output_tokens"].as_u64().unwrap_or(0);
+    (input > 0 || output > 0).then_some((input,output,read,write))
 }
 
 pub fn antigravity_transcript(session_dir: &Path) -> PathBuf {
@@ -838,28 +829,42 @@ fn read_antigravity_native_catalog(home: &Path) -> Result<NativeCatalog, String>
     let summaries_db = home.join("conversation_summaries.db");
     let mut warnings = Vec::new();
     let mut projects_map: BTreeMap<String, NativeProject> = BTreeMap::new();
-    let mut meta_by_id: HashMap<String, (String, String, String, Option<String>)> = HashMap::new();
+    let mut meta_by_id: HashMap<String, (String, String, Vec<String>, Option<String>)> =
+        HashMap::new();
 
     if summaries_db.is_file() {
-        if let Ok(snap) = open_sqlite_readonly_snapshot(&summaries_db) {
-            if let Ok(mut stmt) = snap.conn.prepare(
-                "SELECT conversation_id, COALESCE(title, ''), COALESCE(last_modified_time, ''), \
-                 COALESCE(workspace_uris, ''), parent_conversation_id FROM conversation_summaries",
-            ) {
-                if let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                    ))
-                }) {
-                    for (id, title, lmt, uris, parent) in rows.flatten() {
-                        let local_ws = first_local_workspace_from_uris(&uris);
-                        meta_by_id.insert(id, (title, format_iso_short(&lmt), local_ws, parent));
+        match open_sqlite_readonly_snapshot(&summaries_db) {
+            Ok(snap) => {
+                match snap.conn.prepare(
+                    "SELECT conversation_id, COALESCE(title, ''), COALESCE(last_modified_time, ''), \
+                     COALESCE(workspace_uris, ''), parent_conversation_id FROM conversation_summaries",
+                ) {
+                    Ok(mut stmt) => {
+                        if let Ok(rows) = stmt.query_map([], |r| {
+                            Ok((
+                                r.get::<_, String>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                                r.get::<_, Option<String>>(4)?,
+                            ))
+                        }) {
+                            for (id, title, lmt, uris, parent) in rows.flatten() {
+                                let ws_roots = all_local_workspaces_from_uris(&uris);
+                                meta_by_id
+                                    .insert(id, (title, format_iso_short(&lmt), ws_roots, parent));
+                            }
+                        } else {
+                            warnings.push("无法读取 Antigravity conversation_summaries.db 索引".to_string());
+                        }
+                    }
+                    Err(_) => {
+                        warnings.push("无法解析 Antigravity conversation_summaries.db 索引".to_string());
                     }
                 }
+            }
+            Err(_) => {
+                warnings.push("无法打开 Antigravity conversation_summaries.db 索引".to_string());
             }
         }
     }
@@ -882,14 +887,15 @@ fn read_antigravity_native_catalog(home: &Path) -> Result<NativeCatalog, String>
                 }
                 seen_ids.insert(id.clone());
                 let bytes = fs::metadata(&transcript).map(|m| m.len()).unwrap_or(0);
-                let (title, updated, ws, parent_id) = meta_by_id.get(&id).cloned().unwrap_or_else(|| {
+                let (title, updated, ws_roots, parent_id) = meta_by_id.get(&id).cloned().unwrap_or_else(|| {
                     let mtime = fs::metadata(&transcript)
                         .and_then(|m| m.modified())
                         .ok()
                         .map(|t| DateTime::<Utc>::from(t).format("%Y-%m-%d %H:%M").to_string())
                         .unwrap_or_default();
-                    (id.clone(), mtime, String::new(), None)
+                    (id.clone(), mtime, Vec::new(), None)
                 });
+                let ws = ws_roots.first().cloned().unwrap_or_default();
                 let proj_key = if ws.is_empty() { "antigravity-unassigned".to_string() } else { ws.clone() };
                 let proj = projects_map.entry(proj_key.clone()).or_insert_with(|| NativeProject {
                     id: proj_key.clone(),
@@ -910,6 +916,7 @@ fn read_antigravity_native_catalog(home: &Path) -> Result<NativeCatalog, String>
                     bytes,
                     source: "Antigravity".to_string(),
                     compressed: false,
+                    workspace_roots: ws_roots,
                 });
             }
         }
@@ -932,14 +939,15 @@ fn read_antigravity_native_catalog(home: &Path) -> Result<NativeCatalog, String>
                 }
                 seen_ids.insert(id.clone());
                 let bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                let (title, updated, ws, parent_id) = meta_by_id.get(&id).cloned().unwrap_or_else(|| {
+                let (title, updated, ws_roots, parent_id) = meta_by_id.get(&id).cloned().unwrap_or_else(|| {
                     let mtime = fs::metadata(&p)
                         .and_then(|m| m.modified())
                         .ok()
                         .map(|t| DateTime::<Utc>::from(t).format("%Y-%m-%d %H:%M").to_string())
                         .unwrap_or_default();
-                    (id.clone(), mtime, String::new(), None)
+                    (id.clone(), mtime, Vec::new(), None)
                 });
+                let ws = ws_roots.first().cloned().unwrap_or_default();
                 let proj_key = if ws.is_empty() { "antigravity-unassigned".to_string() } else { ws.clone() };
                 let proj = projects_map.entry(proj_key.clone()).or_insert_with(|| NativeProject {
                     id: proj_key.clone(),
@@ -960,6 +968,7 @@ fn read_antigravity_native_catalog(home: &Path) -> Result<NativeCatalog, String>
                     bytes,
                     source: "Antigravity".to_string(),
                     compressed: false,
+                    workspace_roots: ws_roots,
                 });
             }
         }
@@ -1067,6 +1076,7 @@ fn read_codex_native_catalog(home: &Path) -> Result<NativeCatalog, String> {
                 bytes: meta.len(),
                 source: "Codex".to_string(),
                 compressed: name.ends_with(".zst"),
+                workspace_roots: Vec::new(),
             });
         }
     }
@@ -1136,7 +1146,8 @@ fn read_dsh_native_catalog(home: &Path) -> Result<NativeCatalog, String> {
         project.sessions.push(NativeSession {id:id.into(),title:id.into(),path:log.to_string_lossy().into_owned(),
             archived:archived.contains(id), subagent:parent_id.is_some() || header["origin"]=="subagent",parent_id,
             parent_title:None,updated,bytes:meta.map(|m|m.len()).unwrap_or(0),source:"DSH".into(),
-            compressed:log.extension().is_some_and(|e|e=="zstd") });
+            compressed:log.extension().is_some_and(|e|e=="zstd"),
+            workspace_roots: if cwd.is_empty() { Vec::new() } else { vec![cwd.into()] } });
     }
     Ok(NativeCatalog {
         provider: "dsh".to_string(),
@@ -1146,24 +1157,34 @@ fn read_dsh_native_catalog(home: &Path) -> Result<NativeCatalog, String> {
     })
 }
 
-pub fn first_local_workspace_from_uris(uris_json: &str) -> String {
+pub fn all_local_workspaces_from_uris(uris_json: &str) -> Vec<String> {
     let Ok(arr) = serde_json::from_str::<Vec<String>>(uris_json) else {
-        return String::new();
+        return Vec::new();
     };
+    let mut out = Vec::new();
     for uri in arr {
-        if let Some(rest) = uri.strip_prefix("file:///") {
+        let rest = uri
+            .strip_prefix("file:///")
+            .or_else(|| uri.strip_prefix("file://localhost/"));
+        if let Some(rest) = rest {
             let decoded = percent_decode(rest);
             #[cfg(windows)]
-            {
-                return decoded.replace('/', "\\");
-            }
+            let local = decoded.replace('/', "\\");
             #[cfg(not(windows))]
-            {
-                return format!("/{decoded}");
+            let local = format!("/{decoded}");
+            if !local.is_empty() && !out.contains(&local) {
+                out.push(local);
             }
         }
     }
-    String::new()
+    out
+}
+
+pub fn first_local_workspace_from_uris(uris_json: &str) -> String {
+    all_local_workspaces_from_uris(uris_json)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
 }
 
 fn percent_decode(input: &str) -> String {
@@ -1211,11 +1232,117 @@ pub fn extract_text_from_value(v: &Value) -> String {
     String::new()
 }
 
-pub fn read_native_messages(
+const PREVIEW_MAX_CHARS: usize = 100_000;
+const INDEX_MAX_CHARS: usize = 2_000_000;
+
+type FileStamp = Option<(u64, SystemTime, [u8; 32])>;
+
+#[derive(Clone, PartialEq, Eq)]
+struct PreviewCacheKey {
+    provider: String,
+    home: PathBuf,
+    session_id: String,
+    session_path: Option<String>,
+    file_stamp: FileStamp,
+    wal_stamp: FileStamp,
+}
+
+struct CachedPreviewEntry {
+    key: PreviewCacheKey,
+    messages: Arc<Vec<NativeMessage>>,
+    navigation: Arc<Vec<NativeNavItem>>,
+    revision_hash: String,
+}
+
+static PREVIEW_CACHE: OnceLock<Mutex<VecDeque<CachedPreviewEntry>>> = OnceLock::new();
+
+fn stat_stamp(path: &Path) -> FileStamp {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom};
+
+    let meta = fs::metadata(path).ok()?;
+    let len = meta.len();
+    let modified = meta.modified().ok()?;
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    hasher.update(len.to_le_bytes());
+    if len <= 256 * 1024 {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = file.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+    } else {
+        // O(1) boundary sampling (head + middle + tail) detects in-place rewrites without full-file hashing on large transcripts.
+        let mut buf = [0u8; 8192];
+        for offset in [0u64, len / 2, len.saturating_sub(8192)] {
+            if file.seek(SeekFrom::Start(offset)).is_ok() {
+                if let Ok(n) = file.read(&mut buf) {
+                    hasher.update(&buf[..n]);
+                }
+            }
+        }
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Some((len, modified, digest))
+}
+
+fn hash_preview_messages(messages: &[NativeMessage]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update((messages.len() as u64).to_le_bytes());
+    for m in messages {
+        hasher.update(m.role.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(m.time.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(m.text.as_bytes());
+        hasher.update(b"\x1f");
+        if let Some(th) = &m.thinking {
+            hasher.update(th.as_bytes());
+        }
+        hasher.update(b"\x1f");
+        if let Some(tc) = &m.tool_calls {
+            for c in tc {
+                hasher.update(c.to_string().as_bytes());
+            }
+        }
+        hasher.update(b"\x1e");
+    }
+    let hex = format!("{:x}", hasher.finalize());
+    hex[..16].to_string()
+}
+
+fn preview_stamps(provider: &str, home: &Path, session_path: Option<&str>) -> (FileStamp, FileStamp) {
+    if provider == "opencode" {
+        let db = home.join("opencode.db");
+        return (stat_stamp(&db), stat_stamp(&db.with_extension("db-wal")));
+    }
+    if let Some(p) = session_path.map(Path::new).filter(|p| p.is_file()) {
+        return (stat_stamp(p), None);
+    }
+    (None, None)
+}
+
+/// Used by FTS5 full-text search indexing so keywords beyond the 100,000-character preview bubble cap remain searchable.
+pub fn read_native_messages_for_index(
     provider: &str,
     home_override: Option<&str>,
     session_id: &str,
     session_path: Option<&str>,
+) -> Result<Vec<NativeMessage>, String> {
+    read_native_messages_with_cap(provider, home_override, session_id, session_path, INDEX_MAX_CHARS)
+}
+
+fn read_native_messages_with_cap(
+    provider: &str,
+    home_override: Option<&str>,
+    session_id: &str,
+    session_path: Option<&str>,
+    max_chars: usize,
 ) -> Result<Vec<NativeMessage>, String> {
     let home = home_override
         .filter(|s| !s.trim().is_empty())
@@ -1223,36 +1350,17 @@ pub fn read_native_messages(
         .unwrap_or_else(|| default_home_for(provider));
 
     match provider {
-        "opencode" => load_opencode_messages(&home, session_id),
-        "claude-code" => load_claude_code_messages(&home, session_id, session_path),
-        "gemini-cli" => load_gemini_cli_messages(&home, session_id, session_path),
-        "antigravity" => load_antigravity_transcript_messages(&home, session_id, session_path),
-        "dsh" => load_dsh_messages(&home, session_id, session_path),
-        "codex" => load_codex_messages(&home, session_id, session_path),
+        "opencode" => load_opencode_messages(&home, session_id, max_chars),
+        "claude-code" => load_claude_code_messages(&home, session_id, session_path, max_chars),
+        "gemini-cli" => load_gemini_cli_messages(&home, session_id, session_path, max_chars),
+        "antigravity" => load_antigravity_transcript_messages(&home, session_id, session_path, max_chars),
+        "dsh" => load_dsh_messages(&home, session_id, session_path, max_chars),
+        "codex" => load_codex_messages(&home, session_id, session_path, max_chars),
         _ => Err(format!("Native preview not supported for provider: {provider}")),
     }
 }
 
-/// Native Rust preview reader supporting OpenCode, Claude Code, Gemini CLI, Antigravity transcript, and Codex JSONL.
-pub fn read_native_preview(
-    provider: &str,
-    home_override: Option<&str>,
-    session_id: &str,
-    session_path: Option<&str>,
-    offset: usize,
-) -> Result<NativePreview, String> {
-    let all_messages = read_native_messages(provider, home_override, session_id, session_path)?;
-    let total = all_messages.len();
-    let page_size = 20usize;
-    let slice: Vec<NativeMessage> = all_messages
-        .iter()
-        .skip(offset)
-        .take(page_size)
-        .cloned()
-        .collect();
-    let next_offset = (offset + slice.len()).min(total);
-    let has_more = next_offset < total;
-
+fn build_navigation(all_messages: &[NativeMessage]) -> Vec<NativeNavItem> {
     let mut navigation = Vec::new();
     let mut user_num = 0usize;
     for (idx, msg) in all_messages.iter().enumerate() {
@@ -1272,10 +1380,98 @@ pub fn read_native_preview(
             });
         }
     }
+    navigation
+}
+
+/// Native Rust preview reader with bounded, file-mtime-invalidated page cache so long
+/// conversations never re-parse on every page turn while always reflecting disk edits immediately.
+pub fn read_native_preview(
+    provider: &str,
+    home_override: Option<&str>,
+    session_id: &str,
+    session_path: Option<&str>,
+    offset: usize,
+) -> Result<NativePreview, String> {
+    let home = home_override
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_home_for(provider));
+    let (file_stamp, wal_stamp) = preview_stamps(provider, &home, session_path);
+    let cache_key = PreviewCacheKey {
+        provider: provider.to_string(),
+        home,
+        session_id: session_id.to_string(),
+        session_path: session_path.map(String::from),
+        file_stamp,
+        wal_stamp,
+    };
+
+    let cached = if file_stamp.is_some() {
+        PREVIEW_CACHE
+            .get_or_init(|| Mutex::new(VecDeque::new()))
+            .lock()
+            .ok()
+            .and_then(|mut q| {
+                let pos = q.iter().position(|e| e.key == cache_key)?;
+                let entry = q.remove(pos)?;
+                let hit = (
+                    entry.messages.clone(),
+                    entry.navigation.clone(),
+                    entry.revision_hash.clone(),
+                );
+                q.push_front(entry);
+                Some(hit)
+            })
+    } else {
+        None
+    };
+
+    let (all_messages, navigation, revision_hash) = if let Some(hit) = cached {
+        hit
+    } else {
+        let msgs = Arc::new(read_native_messages_with_cap(
+            provider,
+            home_override,
+            session_id,
+            session_path,
+            PREVIEW_MAX_CHARS,
+        )?);
+        let nav = Arc::new(build_navigation(&msgs));
+        let rev_hash = hash_preview_messages(&msgs);
+        if file_stamp.is_some() {
+            if let Ok(mut q) = PREVIEW_CACHE
+                .get_or_init(|| Mutex::new(VecDeque::new()))
+                .lock()
+            {
+                q.retain(|e| e.key != cache_key);
+                if q.len() >= 4 {
+                    q.pop_back();
+                }
+                q.push_front(CachedPreviewEntry {
+                    key: cache_key,
+                    messages: msgs.clone(),
+                    navigation: nav.clone(),
+                    revision_hash: rev_hash.clone(),
+                });
+            }
+        }
+        (msgs, nav, rev_hash)
+    };
+
+    let total = all_messages.len();
+    let page_size = 20usize;
+    let slice: Vec<NativeMessage> = all_messages
+        .iter()
+        .skip(offset)
+        .take(page_size)
+        .cloned()
+        .collect();
+    let next_offset = (offset + slice.len()).min(total);
+    let has_more = next_offset < total;
 
     Ok(NativePreview {
-        revision: format!("{provider}:{session_id}:{total}"),
-        navigation,
+        revision: format!("{provider}:{session_id}:{total}:{revision_hash}"),
+        navigation: (*navigation).clone(),
         messages: slice,
         total,
         next_offset,
@@ -1283,16 +1479,15 @@ pub fn read_native_preview(
     })
 }
 
-fn cap_message(text: String) -> (String, bool) {
-    const MAX_CHARS: usize = 100_000;
-    if text.chars().count() > MAX_CHARS {
-        (text.chars().take(MAX_CHARS).collect(), true)
+fn cap_message(text: String, max_chars: usize) -> (String, bool) {
+    if text.chars().count() > max_chars {
+        (text.chars().take(max_chars).collect(), true)
     } else {
         (text, false)
     }
 }
 
-fn load_dsh_messages(home: &Path, session_id: &str, session_path: Option<&str>) -> Result<Vec<NativeMessage>, String> {
+fn load_dsh_messages(home: &Path, session_id: &str, session_path: Option<&str>, max_chars: usize) -> Result<Vec<NativeMessage>, String> {
     let root = home.join("sessions").canonicalize().map_err(|e|e.to_string())?;
     let path = Path::new(session_path.ok_or("Missing DSH session path")?).canonicalize().map_err(|e|e.to_string())?;
     if !path.starts_with(root) || !matches!(path.file_name().and_then(|s|s.to_str()), Some("session.v4.jsonl" | "session.v4.jsonl.zstd")) {
@@ -1312,7 +1507,7 @@ fn load_dsh_messages(home: &Path, session_id: &str, session_path: Option<&str>) 
             Some("assistant/message") => "assistant",
             _ => return,
         };
-        let (text,truncated) = cap_message(extract_text_from_value(&data["content"]));
+        let (text,truncated) = cap_message(extract_text_from_value(&data["content"]), max_chars);
         if text.is_empty() {return;}
         messages.push(NativeMessage { role: role.into(), text, truncated,
             time: v["time"].as_i64().and_then(chrono::DateTime::from_timestamp_millis).map(|d|d.to_rfc3339()).unwrap_or_default(),
@@ -1322,7 +1517,7 @@ fn load_dsh_messages(home: &Path, session_id: &str, session_path: Option<&str>) 
     Ok(messages)
 }
 
-fn load_opencode_messages(home: &Path, session_id: &str) -> Result<Vec<NativeMessage>, String> {
+fn load_opencode_messages(home: &Path, session_id: &str, max_chars: usize) -> Result<Vec<NativeMessage>, String> {
     let db_path = home.join("opencode.db");
     let snap = open_sqlite_readonly_snapshot(&db_path)?;
 
@@ -1420,7 +1615,7 @@ fn load_opencode_messages(home: &Path, session_id: &str) -> Result<Vec<NativeMes
             format!("[调用了 {} 个工具]", tool_calls.len())
         } else {
             combined
-        });
+        }, max_chars);
         out.push(NativeMessage {
             role: role.to_string(),
             time: format_epoch_ms(created_ms),
@@ -1446,15 +1641,21 @@ fn load_claude_code_messages(
     home: &Path,
     session_id: &str,
     session_path: Option<&str>,
+    max_chars: usize,
 ) -> Result<Vec<NativeMessage>, String> {
+    let lookup_key = session_id
+        .split_once("::subagent::")
+        .map(|(_, stem)| stem)
+        .unwrap_or(session_id);
     let path = session_path
         .map(PathBuf::from)
         .filter(|p| p.is_file())
-        .or_else(|| find_file_containing_id(&home.join("projects"), session_id, "jsonl"))
+        .or_else(|| find_file_containing_id(&home.join("projects"), lookup_key, "jsonl"))
         .ok_or_else(|| format!("Claude Code session file not found: {session_id}"))?;
 
     let file = fs::File::open(&path).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
+    let mut tool_names: HashMap<String, String> = HashMap::new();
     for line in BufReader::new(file).lines().flatten() {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -1477,10 +1678,13 @@ fn load_claude_code_messages(
         let mut texts = Vec::new();
         let mut thoughts = Vec::new();
         let mut tools = Vec::new();
+        let mut has_plain_text = false;
+        let mut has_tool_result = false;
 
         if let Some(s) = content.as_str() {
             if !s.trim().is_empty() {
                 texts.push(s.to_string());
+                has_plain_text = true;
             }
         } else if let Some(arr) = content.as_array() {
             for block in arr {
@@ -1489,6 +1693,7 @@ fn load_claude_code_messages(
                         if let Some(t) = block.get("text").and_then(|s| s.as_str()) {
                             if !t.trim().is_empty() {
                                 texts.push(t.to_string());
+                                has_plain_text = true;
                             }
                         }
                     }
@@ -1501,7 +1706,43 @@ fn load_claude_code_messages(
                     }
                     "tool_use" => {
                         let name = block.get("name").and_then(|s| s.as_str()).unwrap_or("tool");
-                        tools.push(json!({ "name": name, "status": "called" }));
+                        let tool_id = block.get("id").and_then(|s| s.as_str());
+                        if let Some(tid) = tool_id {
+                            if !tid.is_empty() {
+                                tool_names.insert(tid.to_string(), name.to_string());
+                            }
+                        }
+                        tools.push(json!({ "id": tool_id, "name": name, "status": "called" }));
+                    }
+                    "tool_result" => {
+                        has_tool_result = true;
+                        let tool_use_id = block
+                            .get("tool_use_id")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("");
+                        let name = tool_names
+                            .get(tool_use_id)
+                            .map(String::as_str)
+                            .unwrap_or("tool");
+                        let is_error = block
+                            .get("is_error")
+                            .and_then(|b| b.as_bool())
+                            .unwrap_or(false);
+                        let status_cn = if is_error { "失败" } else { "成功" };
+                        let result_text = extract_text_from_value(
+                            block.get("content").unwrap_or(&Value::Null),
+                        );
+                        let trimmed = result_text.trim();
+                        if trimmed.is_empty() {
+                            texts.push(format!("[工具结果 · {name} · {status_cn}]"));
+                        } else {
+                            texts.push(format!("[工具结果 · {name} · {status_cn}]\n{trimmed}"));
+                        }
+                        tools.push(json!({
+                            "id": if tool_use_id.is_empty() { None } else { Some(tool_use_id) },
+                            "name": name,
+                            "status": if is_error { "error" } else { "completed" },
+                        }));
                     }
                     _ => {}
                 }
@@ -1511,13 +1752,18 @@ fn load_claude_code_messages(
         if texts.is_empty() && tools.is_empty() && thoughts.is_empty() {
             continue;
         }
+        let role = if typ == "user" && has_tool_result && !has_plain_text {
+            "notice"
+        } else {
+            typ
+        };
         let (text, truncated) = cap_message(if texts.is_empty() {
             format!("[调用了 {} 个工具]", tools.len())
         } else {
             texts.join("\n\n")
-        });
+        }, max_chars);
         out.push(NativeMessage {
-            role: typ.to_string(),
+            role: role.to_string(),
             time,
             text,
             truncated,
@@ -1537,15 +1783,16 @@ fn load_gemini_cli_messages(
     home: &Path,
     session_id: &str,
     session_path: Option<&str>,
+    max_chars: usize,
 ) -> Result<Vec<NativeMessage>, String> {
     let path = session_path
         .map(PathBuf::from)
         .filter(|p| p.is_file())
+        .or_else(|| find_file_containing_id(home, session_id, "jsonl"))
         .or_else(|| find_file_containing_id(home, session_id, "json"))
         .ok_or_else(|| format!("Gemini CLI session file not found: {session_id}"))?;
 
-    let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let val = crate::telemetry::gemini_document(&path)?;
     let mut out = Vec::new();
     if let Some(msgs) = val.get("messages").and_then(|m| m.as_array()) {
         for m in msgs {
@@ -1593,7 +1840,7 @@ fn load_gemini_cli_messages(
                 format!("[调用了 {} 个工具]", tools.len())
             } else {
                 raw_text
-            });
+            }, max_chars);
             out.push(NativeMessage {
                 role: role.to_string(),
                 time,
@@ -1616,6 +1863,7 @@ fn load_antigravity_transcript_messages(
     home: &Path,
     session_id: &str,
     session_path: Option<&str>,
+    max_chars: usize,
 ) -> Result<Vec<NativeMessage>, String> {
     let transcript = antigravity_transcript(&home.join("brain").join(session_id));
     let path = if transcript.is_file() {
@@ -1650,7 +1898,7 @@ fn load_antigravity_transcript_messages(
                 .unwrap_or("")
                 .to_string();
             if !content.trim().is_empty() {
-                let (text, truncated) = cap_message(content);
+                let (text, truncated) = cap_message(content, max_chars);
                 out.push(NativeMessage {
                     role: "user".to_string(),
                     time,
@@ -1697,7 +1945,7 @@ fn load_antigravity_transcript_messages(
                 )
             } else {
                 content
-            });
+            }, max_chars);
             out.push(NativeMessage {
                 role: "assistant".to_string(),
                 time,
@@ -1720,6 +1968,7 @@ fn load_codex_messages(
     home: &Path,
     session_id: &str,
     session_path: Option<&str>,
+    max_chars: usize,
 ) -> Result<Vec<NativeMessage>, String> {
     let path = session_path
         .map(PathBuf::from)
@@ -1752,7 +2001,7 @@ fn load_codex_messages(
             if raw.trim().is_empty() {
                 continue;
             }
-            let (text, truncated) = cap_message(raw);
+            let (text, truncated) = cap_message(raw, max_chars);
             out.push(NativeMessage {
                 role: role.to_string(),
                 time,
@@ -1781,4 +2030,202 @@ fn find_file_containing_id(root: &Path, session_id: &str, ext: &str) -> Option<P
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn preview_paging_cache_serves_pages_and_invalidates_on_disk_append() {
+        let root = std::env::temp_dir().join(format!(
+            "prism-preview-cache-{}-{}",
+            std::process::id(),
+            crate::telemetry::now_ms()
+        ));
+        let file = root.join("projects/-demo/long-sess.jsonl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        {
+            let mut f = fs::File::create(&file).unwrap();
+            for i in 1..=25 {
+                writeln!(
+                    f,
+                    "{{\"type\":\"user\",\"sessionId\":\"long-sess\",\"cwd\":\"demo\",\"message\":{{\"content\":\"turn {i}\"}}}}"
+                )
+                .unwrap();
+            }
+        }
+        let home_str = root.to_string_lossy().into_owned();
+        let path_str = file.to_string_lossy().into_owned();
+
+        let p1 = read_native_preview("claude-code", Some(&home_str), "long-sess", Some(&path_str), 0)
+            .unwrap();
+        assert_eq!(p1.total, 25);
+        assert_eq!(p1.messages.len(), 20);
+        assert!(p1.has_more);
+        assert_eq!(p1.next_offset, 20);
+
+        // Page 2 is served from the file-stamp cache.
+        let p2 = read_native_preview("claude-code", Some(&home_str), "long-sess", Some(&path_str), 20)
+            .unwrap();
+        assert_eq!(p2.total, 25);
+        assert_eq!(p2.messages.len(), 5);
+        assert!(!p2.has_more);
+
+        // Appending a 26th message changes file size/stamp -> cache immediately invalidates!
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(
+                f,
+                "{{\"type\":\"assistant\",\"sessionId\":\"long-sess\",\"cwd\":\"demo\",\"message\":{{\"content\":\"turn 26 appended\"}}}}"
+            )
+            .unwrap();
+        }
+        let p2_fresh = read_native_preview(
+            "claude-code",
+            Some(&home_str),
+            "long-sess",
+            Some(&path_str),
+            20,
+        )
+        .unwrap();
+        assert_eq!(p2_fresh.total, 26);
+        assert_eq!(p2_fresh.messages.len(), 6);
+        assert_eq!(p2_fresh.messages.last().unwrap().text, "turn 26 appended");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn claude_reader_renders_tool_result_linked_to_tool_use_for_success_error_and_multiblock() {
+        let root = std::env::temp_dir().join(format!(
+            "prism-claude-toolres-{}-{}",
+            std::process::id(),
+            crate::telemetry::now_ms()
+        ));
+        let file = root.join("projects/-demo/tool-sess.jsonl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let lines = [
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "tool-sess",
+                "cwd": "/work/demo",
+                "timestamp": "2026-12-07T02:00:00Z",
+                "message": { "content": "Run diagnostics" }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "tool-sess",
+                "timestamp": "2026-12-07T02:00:01Z",
+                "message": {
+                    "model": "claude-sonnet-4",
+                    "content": [
+                        { "type": "tool_use", "id": "toolu_ok", "name": "Bash", "input": { "cmd": "ls" } },
+                        { "type": "tool_use", "id": "toolu_err", "name": "Read", "input": { "path": "missing.txt" } }
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "tool-sess",
+                "timestamp": "2026-12-07T02:00:02Z",
+                "message": {
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_ok",
+                            "content": [
+                                { "type": "text", "text": "STDOUT_UNIQUE_PART_1" },
+                                { "type": "text", "text": "STDOUT_UNIQUE_PART_2" }
+                            ]
+                        },
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "toolu_err",
+                            "is_error": true,
+                            "content": "ERR_FILE_NOT_FOUND_99"
+                        }
+                    ]
+                }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "tool-sess",
+                "timestamp": "2026-12-07T02:00:03Z",
+                "message": { "model": "claude-sonnet-4", "content": "All done." }
+            }),
+        ];
+        fs::write(
+            &file,
+            lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let prev = read_native_preview(
+            "claude-code",
+            Some(root.to_string_lossy().as_ref()),
+            "tool-sess",
+            Some(file.to_string_lossy().as_ref()),
+            0,
+        )
+        .unwrap();
+        assert_eq!(prev.total, 4);
+        assert_eq!(prev.navigation.len(), 1, "tool_result must not pollute user question rail");
+        let tr = &prev.messages[2];
+        assert_eq!(tr.role, "notice");
+        assert!(tr.text.contains("Bash"));
+        assert!(tr.text.contains("STDOUT_UNIQUE_PART_1"));
+        assert!(tr.text.contains("STDOUT_UNIQUE_PART_2"));
+        assert!(tr.text.contains("Read"));
+        assert!(tr.text.contains("失败"));
+        assert!(tr.text.contains("ERR_FILE_NOT_FOUND_99"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preview_revision_changes_when_content_rewritten_with_identical_message_count() {
+        let root = std::env::temp_dir().join(format!(
+            "prism-preview-rev-{}-{}",
+            std::process::id(),
+            crate::telemetry::now_ms()
+        ));
+        let file = root.join("projects/-demo/rev-sess.jsonl");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let make_body = |tag: &str| {
+            let mut out = String::new();
+            for i in 1..=24 {
+                out.push_str(&format!(
+                    "{{\"type\":\"user\",\"sessionId\":\"rev-sess\",\"cwd\":\"demo\",\"message\":{{\"content\":\"msg {i:02} {tag}\"}}}}\n"
+                ));
+            }
+            out
+        };
+        fs::write(&file, make_body("OLD1")).unwrap();
+        let home_str = root.to_string_lossy().into_owned();
+        let path_str = file.to_string_lossy().into_owned();
+
+        let p1 = read_native_preview("claude-code", Some(&home_str), "rev-sess", Some(&path_str), 0)
+            .unwrap();
+        assert_eq!(p1.total, 24);
+
+        // Rewrite keeping EXACTLY 24 messages and IDENTICAL byte length ("OLD1" -> "NEW2")!
+        fs::write(&file, make_body("NEW2")).unwrap();
+        let p2 = read_native_preview("claude-code", Some(&home_str), "rev-sess", Some(&path_str), 20)
+            .unwrap();
+        assert_eq!(p2.total, 24);
+        assert_ne!(
+            p1.revision, p2.revision,
+            "same-count same-size rewrite must produce a distinct preview revision"
+        );
+        assert!(p2.messages[0].text.contains("NEW2"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

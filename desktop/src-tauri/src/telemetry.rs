@@ -1,5 +1,6 @@
+use crate::pricing::{estimate_api_cost_usd, PriceContext};
 use crate::harnesses::{
-    antigravity_transcript, default_home_for, discover_harnesses, estimate_api_cost_usd, first_local_workspace_from_uris,
+    antigravity_transcript, default_home_for, discover_harnesses, first_local_workspace_from_uris,
     format_epoch_ms, format_iso_short, open_sqlite_readonly_snapshot, project_title_from_path,
     HarnessDescriptor,
 };
@@ -37,6 +38,12 @@ pub struct LiveSpeedState {
     pub ttft_ms: Option<u64>,
     pub ttft_provenance: MetricProvenance,
     pub active_tool: Option<String>,
+    #[serde(default)]
+    pub generating_count: usize,
+    #[serde(default)]
+    pub tool_count: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agent_rates: BTreeMap<String, f64>,
     pub sse_connected: bool,
     pub sse_url: String,
     pub updated_at_ms: i64,
@@ -56,6 +63,9 @@ impl Default for LiveSpeedState {
             ttft_ms: None,
             ttft_provenance: MetricProvenance::Unavailable,
             active_tool: None,
+            generating_count: 0,
+            tool_count: 0,
+            agent_rates: BTreeMap::new(),
             sse_connected: false,
             sse_url: "http://127.0.0.1:4096".to_string(),
             updated_at_ms: now_ms(),
@@ -238,6 +248,7 @@ pub fn parse_antigravity_transcript_detail(
     project_path: &str,
 ) -> Result<SessionTelemetryDetail, String> {
     let file = fs::File::open(transcript_path).map_err(|e| e.to_string())?;
+    let mut step_models = crate::antigravity_models::StepModels::default();
     let mut model_calls = Vec::new();
     let mut tool_calls = Vec::new();
     let mut input_sum = 0u64;
@@ -264,15 +275,8 @@ pub fn parse_antigravity_transcript_detail(
         if v.get("type").and_then(|s| s.as_str()) != Some("PLANNER_RESPONSE") {
             continue;
         }
-        let uncached_in = v.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
-        let out_tok = v.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
-        let cache_r = v
-            .get("cache_read_tokens")
-            .and_then(|n| n.as_u64())
-            .unwrap_or(0);
-        // Antigravity transcript records `input_tokens` as uncached prompt tokens separate from `cache_read_tokens`.
-        let in_tok = uncached_in + cache_r;
-        let model = v.get("model").and_then(|s| s.as_str()).map(String::from);
+        let Some((in_tok, out_tok, cache_r, cache_w)) = crate::harnesses::antigravity_usage(&v) else { continue };
+        let model = step_models.name(transcript_path, &v).map(String::from);
         if model.is_some() {
             last_model = model.clone();
         }
@@ -320,11 +324,15 @@ pub fn parse_antigravity_transcript_detail(
 
         let est = model
             .as_deref()
-            .and_then(|m| estimate_api_cost_usd(m, in_tok, out_tok, cache_r, 0));
+            .and_then(|m| estimate_api_cost_usd(m, in_tok, out_tok, cache_r, cache_w, PriceContext::at(v["created_at"].as_str().map(parse_iso_ms))));
         if let Some(c) = est {
             total_cost += c;
             any_cost = true;
         }
+        let step_dur = step_models.duration_ms(transcript_path, &v);
+        let step_tps = step_dur.and_then(|ms| {
+            (out_tok > 0 && ms > 0).then(|| ((out_tok as f64 * 1000.0 / ms as f64) * 10.0).round() / 10.0)
+        });
         input_sum += in_tok;
         output_sum += out_tok;
         cache_read_sum += cache_r;
@@ -337,11 +345,15 @@ pub fn parse_antigravity_transcript_detail(
             input_tokens: in_tok,
             output_tokens: out_tok,
             cache_read_tokens: cache_r,
-            cache_write_tokens: 0,
+            cache_write_tokens: cache_w,
             reasoning_tokens: 0,
-            duration_ms: None,
-            tok_per_sec: None,
-            speed_provenance: MetricProvenance::Unavailable,
+            duration_ms: step_dur,
+            tok_per_sec: step_tps,
+            speed_provenance: if step_tps.is_some() {
+                MetricProvenance::Measured
+            } else {
+                MetricProvenance::Unavailable
+            },
             ttft_ms: None,
             ttft_provenance: MetricProvenance::Unavailable,
             api_estimated_usd: est,
@@ -356,6 +368,19 @@ pub fn parse_antigravity_transcript_detail(
             last_ts = dt.format("%Y-%m-%d %H:%M").to_string();
         }
     }
+
+    let measured_dur_sum: u128 = model_calls
+        .iter()
+        .filter_map(|c| c.duration_ms)
+        .map(u128::from)
+        .sum();
+    let measured_out_sum: u128 = model_calls
+        .iter()
+        .filter(|c| c.duration_ms.is_some())
+        .map(|c| u128::from(c.output_tokens))
+        .sum();
+    let avg_tok_per_sec = (measured_dur_sum > 0 && measured_out_sum > 0)
+        .then(|| ((measured_out_sum as f64 * 1000.0 / measured_dur_sum as f64) * 10.0).round() / 10.0);
 
     let active_recently = now_ms().saturating_sub(last_ms) < 5 * 60 * 1000;
     let summary = SessionTelemetrySummary {
@@ -380,7 +405,7 @@ pub fn parse_antigravity_transcript_detail(
         input_tokens: input_sum,
         output_tokens: output_sum,
         cache_read_tokens: cache_read_sum,
-        cache_write_tokens: 0,
+        cache_write_tokens: model_calls.iter().map(|c| c.cache_write_tokens).sum(),
         reasoning_tokens: 0,
         token_provenance: if !model_calls.is_empty() {
             MetricProvenance::Measured
@@ -397,8 +422,12 @@ pub fn parse_antigravity_transcript_detail(
         } else {
             MetricProvenance::Unavailable
         },
-        avg_tok_per_sec: None,
-        speed_provenance: MetricProvenance::Unavailable,
+        avg_tok_per_sec,
+        speed_provenance: if avg_tok_per_sec.is_some() {
+            MetricProvenance::Measured
+        } else {
+            MetricProvenance::Unavailable
+        },
         ttft_ms: None,
         ttft_provenance: MetricProvenance::Unavailable,
         tool_call_count: tool_calls.len(),
@@ -409,7 +438,11 @@ pub fn parse_antigravity_transcript_detail(
                 model_calls.len(),
                 visible_replies
             ),
-            "日志仅记录 created_at，不含首 token 时间戳，故首字延迟标为「暂无数据」".to_string(),
+            if avg_tok_per_sec.is_some() {
+                "输出速度来自本地对话库 steps.metadata 实测耗时（含首字等待）；首字延迟仍标为「暂无数据」".to_string()
+            } else {
+                "日志仅记录 created_at，不含首 token 时间戳，故首字延迟标为「暂无数据」".to_string()
+            },
         ],
     };
 
@@ -420,29 +453,47 @@ pub fn parse_antigravity_transcript_detail(
     })
 }
 
+impl SessionTelemetryDetail {
+    pub fn with_reference_prices(mut self, prices: &crate::reference_prices::Prices) -> Self {
+        if prices.is_empty() { return self; }
+        for call in &mut self.model_calls {
+            if call.api_estimated_usd.is_some() { continue; }
+            let Some(model) = call.model.as_deref() else {continue};
+            if let Some(p) = prices.get(&model.to_ascii_lowercase()) {
+                let cost = p.cost(call.input_tokens, call.output_tokens, call.cache_read_tokens, call.cache_write_tokens);
+                call.api_estimated_usd = Some(cost);
+                *self.summary.api_estimated_usd.get_or_insert(0.0) += cost;
+                self.summary.cost_provenance = MetricProvenance::Estimated;
+            }
+        }
+        self
+    }
+}
+
 #[derive(Default)]
 pub struct FileSummaryCache {
+    reference_prices: crate::reference_prices::Prices,
     entries: HashMap<PathBuf, CachedFileSummary>,
 }
 
 struct CachedFileSummary {
-    revision: (u64, SystemTime),
+    revision: crate::history::SourceStamp,
     summary: SessionTelemetrySummary,
     quotas: Vec<SubscriptionQuota>,
     seen: bool,
 }
 
 impl FileSummaryCache {
+    pub fn set_reference_prices(&mut self, prices: crate::reference_prices::Prices) {
+        if self.reference_prices != prices { self.entries.clear(); self.reference_prices = prices; }
+    }
     fn summary(
         &mut self,
         path: &Path,
         provider: &str,
         read: impl FnOnce() -> Result<(SessionTelemetryDetail, Vec<SubscriptionQuota>), String>,
     ) -> Result<(SessionTelemetrySummary, Vec<SubscriptionQuota>), String> {
-        let revision = || {
-            let meta = fs::metadata(path).ok()?;
-            Some((meta.len(), meta.modified().ok()?))
-        };
+        let revision = || crate::history::source_stamp(provider, path);
         let before = revision();
         if let Some(hit) = self.entries.get_mut(path) {
             if before == Some(hit.revision) && hit.summary.provider == provider {
@@ -453,6 +504,7 @@ impl FileSummaryCache {
             }
         }
         let (detail, quotas) = read()?;
+        let detail = detail.with_reference_prices(&self.reference_prices);
         if let Some(stable) = before.filter(|_| before == revision()) {
             self.entries.insert(path.to_owned(), CachedFileSummary {
                 revision: stable, summary: detail.summary.clone(), quotas: quotas.clone(), seen: true,
@@ -637,7 +689,8 @@ fn read_opencode_session(
         let cache_r = v.pointer("/tokens/cache/read").and_then(|n| n.as_u64()).unwrap_or(0);
         let cache_w = v.pointer("/tokens/cache/write").and_then(|n| n.as_u64()).unwrap_or(0);
         // OpenCode stores `tokens.input` as uncached input separate from `tokens.cache.read`.
-        let in_tok = uncached_in + cache_r;
+        let in_tok = uncached_in + cache_r + cache_w;
+        let out_tok = out_tok + reason_tok;
         let rec_cost = v.get("cost").and_then(|n| n.as_f64()).unwrap_or(0.0);
         if rec_cost > 0.0 {
             recorded_cost_sum += rec_cost;
@@ -648,7 +701,7 @@ fn read_opencode_session(
         } else {
             model
                 .as_deref()
-                .and_then(|m| estimate_api_cost_usd(m, in_tok, out_tok, cache_r, cache_w))
+                .and_then(|m| estimate_api_cost_usd(m, in_tok, out_tok, cache_r, cache_w, PriceContext::at(v.pointer("/time/completed").or_else(|| v.pointer("/time/created")).and_then(Value::as_i64)).with_provider(v["providerID"].as_str())))
         };
         if let Some(c) = est {
             est_cost_sum += c;
@@ -815,7 +868,7 @@ fn read_opencode_session(
     })
 }
 
-fn scan_opencode_telemetry(home: &Path) -> Vec<SessionTelemetrySummary> {
+fn scan_opencode_telemetry(home: &Path, prices: &crate::reference_prices::Prices) -> Vec<SessionTelemetrySummary> {
     let db_path = home.join("opencode.db");
     if !db_path.is_file() {
         return Vec::new();
@@ -853,7 +906,7 @@ fn scan_opencode_telemetry(home: &Path) -> Vec<SessionTelemetrySummary> {
         .filter_map(|(id, meta)| {
             read_opencode_session(&snap.conn, &db_path, &id, meta)
                 .ok()
-                .map(|d| d.summary)
+                .map(|d| d.with_reference_prices(prices).summary)
         })
         .collect()
 }
@@ -987,12 +1040,12 @@ pub fn parse_claude_code_session_detail(
         }
         let est = model
             .as_deref()
-            .and_then(|m| estimate_api_cost_usd(m, in_tok + cache_r, out_tok, cache_r, cache_w));
+            .and_then(|m| estimate_api_cost_usd(m, in_tok + cache_r + cache_w, out_tok, cache_r, cache_w, PriceContext::claude(v["timestamp"].as_str().map(parse_iso_ms), usage)));
         if let Some(c) = est {
             est_cost_sum += c;
             any_cost = true;
         }
-        in_sum += in_tok + cache_r;
+        in_sum += in_tok + cache_r + cache_w;
         out_sum += out_tok;
         cache_r_sum += cache_r;
         cache_w_sum += cache_w;
@@ -1002,7 +1055,7 @@ pub fn parse_claude_code_session_detail(
             timestamp: ts_str,
             model,
             has_visible_reply: has_visible,
-            input_tokens: in_tok + cache_r,
+            input_tokens: in_tok + cache_r + cache_w,
             output_tokens: out_tok,
             cache_read_tokens: cache_r,
             cache_write_tokens: cache_w,
@@ -1190,12 +1243,17 @@ pub fn parse_codex_session_detail(
     let mut tool_calls = Vec::new();
     let mut visible_replies = 0usize;
     let mut quotas = Vec::new();
+    let mut scope = crate::codex_log::RolloutScope::default();
     let mut usage = crate::codex_log::Usage::default();
+    let mut model_provider = None;
 
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if !scope.accepts(&v, v["timestamp"].as_str().map(parse_iso_ms)) {
+            continue;
+        }
         if let Some(ts) = v.get("timestamp").and_then(|s| s.as_str()) {
             let ms = parse_iso_ms(ts);
             if ms >= last_ms {
@@ -1207,6 +1265,7 @@ pub fn parse_codex_session_detail(
         let Some(pl) = v.get("payload") else { continue };
         match typ {
             "session_meta" => {
+                model_provider = pl["model_provider"].as_str().map(str::to_owned);
                 if let Some(id) = pl.get("id").and_then(|s| s.as_str()) {
                     session_id = id.to_string();
                 }
@@ -1215,6 +1274,7 @@ pub fn parse_codex_session_detail(
                 }
                 if let Some(pid) = pl
                     .pointer("/source/subagent/thread_spawn/parent_thread_id")
+                    .or_else(|| pl.get("parent_thread_id"))
                     .or_else(|| pl.get("parent_id"))
                     .and_then(|s| s.as_str())
                     .filter(|s| !s.trim().is_empty())
@@ -1264,20 +1324,17 @@ pub fn parse_codex_session_detail(
                 }
             }
             "token_usage_record" | "event_msg" if typ=="token_usage_record" || pl["type"]=="token_count" => {
-                if let Some(last_u)=usage.event(&v,Some(&session_id)){
+                if let Some(last_u)=usage.event(&v,None){
                             let li = last_u.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
                             let lo = last_u.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
                             let lc = last_u.get("cached_input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
                             let lr = last_u.get("reasoning_output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
                             last_total_in+=li;last_total_out+=lo;last_total_cache+=lc;last_total_reason+=lr;
-                            last_total_cache_w+=last_u["cache_write_input_tokens"].as_u64().unwrap_or(0);
-                            let est = estimate_api_cost_usd(
-                                model.as_deref().unwrap_or("gpt-5-codex"),
-                                li,
-                                lo,
-                                lc,
-                                0,
-                            );
+                            let write = last_u["cache_write_input_tokens"].as_u64().unwrap_or(0);
+                            last_total_cache_w += write;
+                            let ctx = PriceContext::at(v["timestamp"].as_str().map(parse_iso_ms))
+                                .with_provider(model_provider.as_deref());
+                            let est = model.as_deref().and_then(|m| estimate_api_cost_usd(m, li, lo, lc, write, ctx));
                             model_calls.push(ModelCallRecord {
                                 index: model_calls.len() + 1,
                                 timestamp: last_ts.clone(),
@@ -1286,7 +1343,7 @@ pub fn parse_codex_session_detail(
                                 input_tokens: li,
                                 output_tokens: lo,
                                 cache_read_tokens: lc,
-                                cache_write_tokens: 0,
+                                cache_write_tokens: write,
                                 reasoning_tokens: lr,
                                 duration_ms: None,
                                 tok_per_sec: None,
@@ -1339,13 +1396,7 @@ pub fn parse_codex_session_detail(
         }
     }
 
-    let est_total = estimate_api_cost_usd(
-        model.as_deref().unwrap_or("gpt-5-codex"),
-        last_total_in,
-        last_total_out,
-        last_total_cache,
-        last_total_cache_w,
-    );
+    let est_total = model_calls.iter().filter_map(|c| c.api_estimated_usd).reduce(|sum, usd| sum + usd);
     let summary = SessionTelemetrySummary {
         provider: "codex".to_string(),
         source_origin: "codex-rollout".to_string(),
@@ -1435,9 +1486,45 @@ fn scan_codex_telemetry(home: &Path, cache: &mut FileSummaryCache) -> (Vec<Sessi
     (out, latest_quotas)
 }
 
+pub(crate) fn gemini_document(path: &Path) -> Result<Value,String> {
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let reader = BufReader::new(file);
+    if path.extension().is_none_or(|ext| ext != "jsonl") {
+        return serde_json::from_reader(reader).map_err(|e| e.to_string());
+    }
+    let mut doc = serde_json::json!({});
+    let mut messages = Vec::<Value>::new();
+    let mut positions = HashMap::<String,usize>::new();
+    let mut upsert = |m: &Value| {
+        if m["type"].as_str().is_none() { return; }
+        if let Some(id) = m["id"].as_str() {
+            if let Some(&position) = positions.get(id) {
+                if m.get("tokens").is_some() || messages[position].get("tokens").is_none() {
+                    messages[position] = m.clone();
+                }
+                return;
+            }
+            positions.insert(id.into(),messages.len());
+        }
+        messages.push(m.clone());
+    };
+    for line in reader.lines() {
+        let line = line.map_err(|e| e.to_string())?;
+        let Ok(row) = serde_json::from_str::<Value>(&line) else { continue };
+        let meta = row.get("$set").unwrap_or(&row);
+        if let Some(sid) = meta["sessionId"].as_str() { doc["sessionId"] = sid.into(); }
+        if let Some(st) = meta["startTime"].as_str() { doc["startTime"] = st.into(); }
+        if let Some(lu) = meta["lastUpdated"].as_str() { doc["lastUpdated"] = lu.into(); }
+        if let Some(rows) = meta["messages"].as_array() {
+            for m in rows { upsert(m); }
+        } else { upsert(&row); }
+    }
+    doc["messages"] = Value::Array(messages);
+    Ok(doc)
+}
+
 pub fn parse_gemini_cli_session_detail(path: &Path) -> Result<SessionTelemetryDetail, String> {
-    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let val: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    let val = gemini_document(path)?;
     let session_id = val
         .get("sessionId")
         .and_then(|s| s.as_str())
@@ -1494,11 +1581,14 @@ pub fn parse_gemini_cli_session_detail(path: &Path) -> Result<SessionTelemetryDe
             if model.is_some() {
                 last_model = model.clone();
             }
-            let toks = m.get("tokens");
+            let Some(toks) = m.get("tokens").filter(|v| v.is_object()) else { continue };
+            let toks = Some(toks);
             let in_tok = toks.and_then(|t| t.get("input")).and_then(|n| n.as_u64()).unwrap_or(0);
             let out_tok = toks.and_then(|t| t.get("output")).and_then(|n| n.as_u64()).unwrap_or(0);
             let cache_r = toks.and_then(|t| t.get("cached")).and_then(|n| n.as_u64()).unwrap_or(0);
             let thoughts = toks.and_then(|t| t.get("thoughts")).and_then(|n| n.as_u64()).unwrap_or(0);
+            let in_tok = in_tok + toks.and_then(|t| t["tool"].as_u64()).unwrap_or(0);
+            let out_tok = out_tok + thoughts;
             let has_visible = !crate::harnesses::extract_text_from_value(
                 m.get("content").unwrap_or(&Value::Null),
             )
@@ -1530,7 +1620,7 @@ pub fn parse_gemini_cli_session_detail(path: &Path) -> Result<SessionTelemetryDe
             }
             let est = model
                 .as_deref()
-                .and_then(|md| estimate_api_cost_usd(md, in_tok, out_tok + thoughts, cache_r, 0));
+                .and_then(|md| estimate_api_cost_usd(md, in_tok, out_tok, cache_r, 0, PriceContext::at(m["timestamp"].as_str().map(parse_iso_ms))));
             if let Some(c) = est {
                 est_cost_sum += c;
                 any_cost = true;
@@ -1620,7 +1710,7 @@ fn scan_gemini_cli_telemetry(home: &Path, cache: &mut FileSummaryCache) -> Vec<S
     for entry in WalkDir::new(home).max_depth(3).into_iter().flatten() {
         let p = entry.path();
         if p.is_file()
-            && p.extension().and_then(|e| e.to_str()) == Some("json")
+            && matches!(p.extension().and_then(|e| e.to_str()),Some("json" | "jsonl"))
             && p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()) == Some("chats")
         {
             if let Ok((summary, _)) = cache.summary(p, "gemini-cli", || {
@@ -1683,7 +1773,7 @@ pub fn build_cached_telemetry_snapshot(
 
     for entry in cache.entries.values_mut() { entry.seen = false; }
     let ag_sessions = scan_antigravity_telemetry(&home_for("antigravity"), cache);
-    let oc_sessions = scan_opencode_telemetry(&home_for("opencode"));
+    let oc_sessions = scan_opencode_telemetry(&home_for("opencode"), &cache.reference_prices);
     let (cc_sessions, cc_quotas) =
         scan_claude_code_telemetry(&home_for("claude-code"), cache, claude_statusline_path);
     let (cx_sessions, cx_quotas) = scan_codex_telemetry(&home_for("codex"), cache);
@@ -2033,7 +2123,7 @@ mod tests {
         let start = std::time::Instant::now();
         let warm = build_cached_telemetry_snapshot(&HashMap::new(), None, LiveSpeedState::default(), true, &mut cache);
         println!("file summaries: {}, {:.1} MiB, cold {:.1} ms, warm {:.1} ms, warm calls {}",
-            cache.entries.len(), cache.entries.values().map(|item| item.revision.0).sum::<u64>() as f64 / 1048576.0,
+            cache.entries.len(), cache.entries.values().map(|item| (item.revision.0).0).sum::<u64>() as f64 / 1048576.0,
             cold.as_secs_f64()*1000.0, start.elapsed().as_secs_f64()*1000.0, warm.total_model_calls);
         println!("=== REAL LOCAL PRISMDECK TELEMETRY VERIFICATION ===");
         println!(

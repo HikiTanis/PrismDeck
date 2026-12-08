@@ -38,13 +38,38 @@ pub fn accepts(path: &Path) -> bool {
 }
 pub fn open(path: &Path) -> io::Result<Box<dyn Read>> {
     let file = File::open(path)?;
-    if path.extension().is_some_and(|e| e == "zst") {
+    if path.extension().is_some_and(|e| e == "zst" || e == "zstd") {
         let frame = StreamingDecoder::new(BufReader::new(file)).map_err(io::Error::other)?;
         Ok(Box::new(Frames {
             current: Some(frame),
         }))
     } else {
         Ok(Box::new(file))
+    }
+}
+
+/// Codex subagents may replay their parent's metadata and earlier numbered records.
+#[derive(Default)]
+pub struct RolloutScope {
+    seen_meta: bool,
+    created_ms: Option<i64>,
+    first_ordinal: Option<u64>,
+}
+
+impl RolloutScope {
+    pub fn accepts(&mut self, row: &serde_json::Value, timestamp_ms: Option<i64>) -> bool {
+        if row["type"] == "session_meta" {
+            if self.seen_meta {
+                return false;
+            }
+            self.seen_meta = true;
+            self.created_ms = timestamp_ms;
+            self.first_ordinal = row.pointer("/payload/subagent_history_start_ordinal")
+                .and_then(|v| v.as_u64());
+            return true;
+        }
+        !self.created_ms.zip(timestamp_ms).is_some_and(|(start, ts)| ts < start.saturating_sub(2000))
+            && !self.first_ordinal.zip(row["ordinal"].as_u64()).is_some_and(|(start, n)| n < start)
     }
 }
 

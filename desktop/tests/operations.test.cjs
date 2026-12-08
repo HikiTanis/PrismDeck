@@ -318,3 +318,67 @@ for (const kind of ['same-thread', 'forked-compressed']) {
     assert.equal(fs.existsSync(missingOutput), false);
   });
 }
+
+test('Codex and DSH includeDescendants backups match planDelete tree, return affectedIds on delete, and restore 3-level trees without project files', () => {
+  // 1. Codex 3-level tree: parent -> child -> grandchild
+  const codexHome = path.join(work, 'codex-tree-src');
+  const codexDst = path.join(work, 'codex-tree-dst');
+  const codexDir = path.join(codexHome, 'sessions', '2026', '12', '07');
+  const projDir = path.join(codexHome, 'workspace');
+  for (const d of [codexDir, projDir, codexDst]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(projDir, 'secret-src.txt'), 'source code not in chat backup');
+  initializeCodexIndex(codexDst);
+  const pId = crypto.randomUUID(), cId = crypto.randomUUID(), gId = crypto.randomUUID();
+  const writeCodex = (id, parentId, text) => {
+    const payload = { id, session_id: parentId || id, cwd: projDir, timestamp: '2026-12-07T02:00:00Z', originator: 'codex-cli', cli_version: '0.172.0', model_provider: 'openai', history_mode: 'legacy',
+      ...(parentId ? { parent_thread_id: parentId, thread_source: 'subagent', source: { subagent: { thread_spawn: { parent_thread_id: parentId } } } } : { source: 'cli' }) };
+    fs.writeFileSync(path.join(codexDir, `rollout-2026-12-07T02-00-00-${id}.jsonl`),
+      JSON.stringify({ timestamp: '2026-12-07T02:00:00Z', type: 'session_meta', payload }) + '\n' +
+      JSON.stringify({ timestamp: '2026-12-07T02:00:01Z', type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } }) + '\n');
+  };
+  writeCodex(pId, null, 'parent turn');
+  writeCodex(cId, pId, 'child turn');
+  writeCodex(gId, cId, 'grandchild turn');
+
+  const codexPlan = success({ provider: 'codex', home: codexHome, action: 'planDelete', ids: [pId], projectMode: 'none', permanent: true });
+  const expectedCodexIds = codexPlan.sessions.map(s => s.id).sort();
+  assert.deepEqual(expectedCodexIds, [pId, cId, gId].sort());
+
+  const codexPkg = path.join(work, 'codex-tree.codexchat');
+  const codexBackup = success({ provider: 'codex', home: codexHome, action: 'backup', ids: [pId], includeFiles: false, includeDescendants: true, output: codexPkg });
+  assert.equal(codexBackup.count, 3);
+  assert.equal(codexBackup.subagentCount, 2);
+  const codexInfo = success({ provider: 'codex', home: codexHome, action: 'packageInfo', package: codexPkg });
+  assert.equal(codexInfo.hasFiles, false);
+  assert.equal(codexInfo.mainCount, 1);
+  assert.equal(codexInfo.subagentCount, 2);
+
+  const codexDel = success({ provider: 'codex', home: codexHome, action: 'delete', ids: [pId], projectMode: 'none', permanent: true, token: codexPlan.token });
+  assert.deepEqual([...codexDel.affectedIds].sort(), expectedCodexIds);
+
+  success({ provider: 'codex', home: codexDst, action: 'import', package: codexPkg, map: false, restoreFiles: false, mode: 'merge', conflict: 'empty' });
+  const restoredCodex = success({ provider: 'codex', home: codexDst, action: 'list' }, true).projects.flatMap(p => p.sessions);
+  assert.equal(restoredCodex.length, 3);
+  const rootRestored = restoredCodex.find(s => !s.subagent);
+  assert.ok(rootRestored, 'restored tree must include root main session');
+  const childRestored = restoredCodex.find(s => s.parentId === rootRestored.id);
+  assert.ok(childRestored, 'restored tree must preserve parent->child link');
+  const grandRestored = restoredCodex.find(s => s.parentId === childRestored.id);
+  assert.ok(grandRestored, 'restored tree must preserve child->grandchild link');
+
+  // 2. DSH parent -> child tree backup with includeDescendants + affectedIds on delete
+  const dshHome = path.join(work, 'dsh-tree-src');
+  fs.cpSync(source.dsh, dshHome, { recursive: true });
+  const dshPlan = success({ provider: 'dsh', home: dshHome, action: 'planDelete', ids: ['main-demo'], projectMode: 'none' });
+  const expectedDshIds = dshPlan.sessions.map(s => s.id).sort();
+  assert.equal(expectedDshIds.length, 2);
+  const dshPkg = path.join(work, 'dsh-tree.dshchat');
+  const dshBackup = success({ provider: 'dsh', home: dshHome, action: 'backup', ids: ['main-demo'], includeFiles: false, includeDescendants: true, output: dshPkg });
+  assert.equal(dshBackup.count, 2);
+  assert.equal(dshBackup.subagentCount, 1);
+  const dshInfo = success({ provider: 'dsh', home: dshHome, action: 'packageInfo', package: dshPkg });
+  assert.equal(dshInfo.hasFiles, false);
+  assert.equal(dshInfo.mainCount + dshInfo.subagentCount, 2);
+  const dshDel = success({ provider: 'dsh', home: dshHome, action: 'delete', ids: ['main-demo'], projectMode: 'none', token: dshPlan.token });
+  assert.deepEqual([...dshDel.affectedIds].sort(), expectedDshIds);
+});

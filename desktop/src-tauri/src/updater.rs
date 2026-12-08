@@ -4,7 +4,9 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashSet, fs, io::{Read, Write}, path::{Component, Path, PathBuf}, process::Command, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tauri::{Emitter, Manager};
 
-const REPO: &str = "HikiTanis/ai-conversation-manager";
+const REPO: &str = "HikiTanis/PrismDeck";
+const LEGACY_REPO: &str = "HikiTanis/ai-conversation-manager";
+const ALLOWED_REPOS: &[&str] = &[REPO, LEGACY_REPO];
 const EXE: &str = "conversation-manager-desktop.exe";
 const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
 const ROOTS: &[&str] = &[EXE, "engine", "Start.cmd", "README.txt", "LICENSE.txt"];
@@ -81,12 +83,27 @@ fn latest_manifest(client: &Client) -> Result<Release, String> {
     Ok(release)
 }
 
+fn release_repo_and_tag(url: &reqwest::Url) -> Result<(&'static str, String), String> {
+    if url.scheme() != "https" || url.host_str() != Some("github.com") {
+        return Err("Invalid release page source".into());
+    }
+    let path = url.path();
+    for &repo in ALLOWED_REPOS {
+        let prefix = format!("/{repo}/releases/tag/");
+        if path.len() > prefix.len() && path[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+            let tag = &path[prefix.len()..];
+            if tag != format!("v{}", version(tag)?) {
+                return Err("Invalid stable release tag".into());
+            }
+            return Ok((repo, tag.into()));
+        }
+    }
+    Err("Invalid release page URL".into())
+}
+
+#[cfg(test)]
 fn release_tag(url: &reqwest::Url) -> Result<String, String> {
-    let prefix = format!("/{REPO}/releases/tag/");
-    if url.scheme() != "https" || url.host_str() != Some("github.com") { return Err("Invalid release page source".into()); }
-    let tag = url.path().strip_prefix(&prefix).ok_or("Invalid release page URL")?;
-    if tag != format!("v{}", version(tag)?) { return Err("Invalid stable release tag".into()); }
-    Ok(tag.into())
+    release_repo_and_tag(url).map(|(_, tag)| tag)
 }
 
 fn checksum(text: &str, name: &str) -> Result<String, String> {
@@ -104,9 +121,9 @@ fn checksum(text: &str, name: &str) -> Result<String, String> {
 fn latest_public_page(client: &Client) -> Result<Release, String> {
     let response = client.get(format!("https://github.com/{REPO}/releases/latest"))
         .timeout(Duration::from_secs(20)).send().map_err(|e| format!("{e:?}"))?.error_for_status().map_err(|e| e.to_string())?;
-    let tag = release_tag(response.url())?;
+    let (resolved_repo, tag) = release_repo_and_tag(response.url())?;
     drop(response);
-    let base = format!("https://github.com/{REPO}/releases/download/{tag}");
+    let base = format!("https://github.com/{resolved_repo}/releases/download/{tag}");
     let response = client.get(format!("{base}/SHA256SUMS.txt")).timeout(Duration::from_secs(20)).send().map_err(|e| e.to_string())?;
     let checks = String::from_utf8(read_bounded(response, 16384)?).map_err(|e| e.to_string())?;
     let mut assets = Vec::new();
@@ -118,7 +135,7 @@ fn latest_public_page(client: &Client) -> Result<Release, String> {
         let size = response.headers().get(reqwest::header::CONTENT_LENGTH).and_then(|s| s.to_str().ok()).and_then(|s| s.parse::<u64>().ok()).ok_or("Package size is unavailable")?;
         assets.push(Asset { name, browser_download_url: url, size, digest: Some(digest) });
     }
-    let notes = client.get(format!("https://raw.githubusercontent.com/{REPO}/{tag}/docs/releases/{tag}.md"))
+    let notes = client.get(format!("https://raw.githubusercontent.com/{resolved_repo}/{tag}/docs/releases/{tag}.md"))
         .timeout(Duration::from_secs(10)).send().map_err(|e| e.to_string()).and_then(|r| read_bounded(r, 128 * 1024))
         .ok().and_then(|b| String::from_utf8(b).ok());
     let release = Release { tag_name: tag, draft: false, prerelease: false, body: notes, published_at: None, assets };
@@ -166,8 +183,17 @@ fn select_asset(release: &Release, installed: bool) -> Result<&Asset, String> {
     let matches: Vec<_> = release.assets.iter().filter(|a| a.name == name).collect();
     if matches.len() != 1 { return Err("This release does not yet contain the required Windows package. Try again later.".into()); }
     let asset = matches[0];
-    let expected = format!("https://github.com/{REPO}/releases/download/{}/{}", release.tag_name, name);
-    if asset.browser_download_url != expected || asset.size == 0 || asset.size > MAX_PACKAGE { return Err("Invalid update package metadata".into()); }
+    let expected_suffix = format!("/releases/download/{}/{}", release.tag_name, name);
+    let url_ok = asset
+        .browser_download_url
+        .strip_prefix("https://github.com/")
+        .and_then(|rest| rest.strip_suffix(&expected_suffix))
+        .is_some_and(|repo| {
+            ALLOWED_REPOS
+                .iter()
+                .any(|allowed| repo.eq_ignore_ascii_case(allowed))
+        });
+    if !url_ok || asset.size == 0 || asset.size > MAX_PACKAGE { return Err("Invalid update package metadata".into()); }
     expected_hash(asset)?;
     Ok(asset)
 }
@@ -448,7 +474,17 @@ mod tests {
     }
     #[test] fn public_fallback_validates_tag_and_checksums() {
         assert!(release_tag(&reqwest::Url::parse(&format!("https://github.com/{REPO}/releases/tag/v2.1.0")).unwrap()).is_ok());
-        for url in ["https://evil.example/releases/tag/v2.1.0", "https://github.com/other/repo/releases/tag/v2.1.0", "https://github.com/HikiTanis/ai-conversation-manager/releases/tag/v2.2.0-rc.1"] { assert!(release_tag(&reqwest::Url::parse(url).unwrap()).is_err()); }
+        assert!(release_tag(&reqwest::Url::parse(&format!("https://github.com/{LEGACY_REPO}/releases/tag/v2.2.1")).unwrap()).is_ok());
+        assert!(release_tag(&reqwest::Url::parse("https://github.com/hikitanis/prismdeck/releases/tag/v3.0.0").unwrap()).is_ok());
+        for url in [
+            "https://evil.example/releases/tag/v2.1.0",
+            "https://github.com/other/repo/releases/tag/v2.1.0",
+            "https://github.com/other/PrismDeck/releases/tag/v3.0.0",
+            "https://github.com/HikiTanis/ai-conversation-manager/releases/tag/v2.2.0-rc.1",
+            "https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.0-beta.2",
+        ] {
+            assert!(release_tag(&reqwest::Url::parse(url).unwrap()).is_err(), "{url}");
+        }
         let line = format!("{}  app.zip\n", "a".repeat(64));
         assert!(checksum(&line, "app.zip").is_ok()); assert!(checksum(&line, "wrong.zip").is_err()); assert!(checksum(&(line.clone() + &line), "app.zip").is_err());
     }
@@ -465,6 +501,12 @@ mod tests {
     #[test] fn releases_require_exact_asset_and_hash() {
         let mut release = Release { tag_name: "v2.1.0".into(), draft: false, prerelease: false, body: None, published_at: None, assets: vec![Asset { name: "AI-Conversation-Manager-2.1.0-Windows-x64-Portable.zip".into(), browser_download_url: format!("https://github.com/{REPO}/releases/download/v2.1.0/AI-Conversation-Manager-2.1.0-Windows-x64-Portable.zip"), size: 100, digest: Some(format!("sha256:{}", "a".repeat(64))) }] };
         assert!(select_asset(&release, false).is_ok()); assert!(select_asset(&release, true).is_err());
+        // Legacy repository URLs remain accepted so renamed releases upgrade smoothly across versions.
+        release.assets[0].browser_download_url = format!("https://github.com/{LEGACY_REPO}/releases/download/v2.1.0/AI-Conversation-Manager-2.1.0-Windows-x64-Portable.zip");
+        assert!(select_asset(&release, false).is_ok());
+        // Foreign repo with matching filename is still strictly rejected.
+        release.assets[0].browser_download_url = "https://github.com/attacker/PrismDeck/releases/download/v2.1.0/AI-Conversation-Manager-2.1.0-Windows-x64-Portable.zip".into();
+        assert!(select_asset(&release, false).is_err());
         release.assets[0].browser_download_url = "https://example.com/evil.exe".into(); assert!(select_asset(&release, false).is_err());
         release.assets[0].digest = None; assert!(expected_hash(&release.assets[0]).is_err());
     }

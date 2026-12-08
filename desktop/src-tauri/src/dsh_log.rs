@@ -1,10 +1,14 @@
+use crate::pricing::{estimate_cost_and_cache_savings_usd, PriceContext};
 use ruzstd::decoding::StreamingDecoder;
 use serde_json::Value;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 
 const LIMIT: u64 = 128 * 1024 * 1024;
+const MAX_LINE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_STREAM_DECOMPRESSED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 pub fn header(path: &Path) -> io::Result<Value> {
     let file = File::open(path)?;
@@ -23,30 +27,51 @@ pub fn header(path: &Path) -> io::Result<Value> {
 }
 
 pub fn read_records(path: &Path, mut visit: impl FnMut(&Value)) -> io::Result<()> {
-    let file = File::open(path)?;
-    if file.metadata()?.len() > LIMIT {
+    let file_len = fs::metadata(path)?.len();
+    if file_len > MAX_FILE_BYTES {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let mut reader = BufReader::new(file);
-    let mut decoded = Vec::new();
-    if path.extension().is_some_and(|ext| ext == "zstd") {
-        while !reader.fill_buf()?.is_empty() {
-            let decoder = StreamingDecoder::new(&mut reader).map_err(io::Error::other)?;
-            decoder
-                .take(LIMIT + 1 - decoded.len() as u64)
-                .read_to_end(&mut decoded)?;
-            if decoded.len() as u64 > LIMIT {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
+    // Guard against Zstd zip-bombs (ratio > 64x on tiny files) while allowing legitimate multi-hundred-MB session logs to stream with bounded line RAM.
+    let stream_limit = file_len
+        .saturating_mul(64)
+        .clamp(LIMIT, MAX_STREAM_DECOMPRESSED_BYTES);
+    let mut reader = BufReader::new(crate::codex_log::open(path)?);
+    let mut line = Vec::new();
+    let mut total_decoded = 0u64;
+    loop {
+        line.clear();
+        let remaining = stream_limit.saturating_add(1).saturating_sub(total_decoded);
+        let max_this_line = remaining.min(MAX_LINE_BYTES.saturating_add(1));
+        let read = reader
+            .by_ref()
+            .take(max_this_line)
+            .read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
         }
-    } else {
-        reader.take(LIMIT + 1).read_to_end(&mut decoded)?;
-        if decoded.len() as u64 > LIMIT {
+        total_decoded = total_decoded.saturating_add(read as u64);
+        if total_decoded > stream_limit {
             return Err(io::ErrorKind::InvalidData.into());
         }
-    }
-    for line in decoded.split(|&b| b == b'\n') {
-        if let Ok(v) = serde_json::from_slice(line) {
+        // Skip oversized single-line blobs without aborting the rest of the session stream.
+        if (read as u64) > MAX_LINE_BYTES && !line.ends_with(b"\n") {
+            let mut discard = [0u8; 8192];
+            loop {
+                let n = reader.read(&mut discard)?;
+                if n == 0 {
+                    break;
+                }
+                total_decoded = total_decoded.saturating_add(n as u64);
+                if total_decoded > stream_limit {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                if discard[..n].contains(&b'\n') {
+                    break;
+                }
+            }
+            continue;
+        }
+        if let Ok(v) = serde_json::from_slice(&line) {
             visit_record(&v, &mut visit);
         }
     }
@@ -112,7 +137,13 @@ use crate::telemetry::{
 };
 use std::collections::HashSet;
 pub(crate) fn parse_detail(path: &Path) -> Result<SessionTelemetryDetail, String> {
+    parse_with_keys(path).map(|(detail, _)| detail)
+}
+
+pub(crate) fn parse_with_keys(path: &Path) -> Result<(SessionTelemetryDetail, Vec<(Option<String>, Option<f64>)>), String> {
     let mut calls = Vec::new();
+    let mut keys = Vec::new();
+    let mut created = None;
     let mut seen = HashSet::new();
     let mut step = None;
     let mut id = String::new();
@@ -121,21 +152,26 @@ pub(crate) fn parse_detail(path: &Path) -> Result<SessionTelemetryDetail, String
     let mut title = String::new();
     let mut updated = 0;
     let mut model = None;
+    let mut model_provider: Option<String> = None;
     let mut replies = 0usize;
     crate::dsh_log::read_records(path, |v| {
         let at = v["time"].as_i64();
+        if at.zip(created).is_some_and(|(ts,start): (i64,i64)| ts < start.saturating_sub(2000)) { return; }
         updated = updated.max(at.unwrap_or(0));
         match v["type"].as_str() {
-            Some("session") if v["version"] == 4 => {
+            Some("session") if v["version"] == 4 && created.is_none() => {
+                created = Some(v["createdAt"].as_i64().unwrap_or(0));
                 id = v["id"].as_str().unwrap_or("").to_owned();
                 parent = v["parentSession"].as_str().map(String::from);
                 cwd = v["cwd"].as_str().unwrap_or("").to_owned();
             }
             Some("request/header") => {
-                model = v
-                    .pointer("/data/header/config/model")
-                    .and_then(Value::as_str)
-                    .map(String::from)
+                if let Some(m) = v.pointer("/data/header/config/model").and_then(Value::as_str) {
+                    model = Some(m.to_owned());
+                }
+                if let Some(p) = v.pointer("/data/header/config/provider").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                    model_provider = Some(p.to_owned());
+                }
             }
             Some("step/start") => step = at,
             Some("user/message") if title.is_empty() => {
@@ -151,17 +187,16 @@ pub(crate) fn parse_detail(path: &Path) -> Result<SessionTelemetryDetail, String
                 let Some(usage) = v.pointer("/data/usage").filter(|u| u.is_object()) else {
                     return;
                 };
-                if let Some(mid) = v.pointer("/data/message/id").and_then(Value::as_str) {
-                    if !seen.insert(mid.to_owned()) {
-                        return;
-                    }
-                }
+                let key = v.pointer("/data/message/id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                    .map(|s| format!("dsh:message:{s}")).or_else(|| (!v["seq"].is_null())
+                        .then(|| format!("dsh:seq:{id}:{}",v["seq"])));
+                if key.as_ref().is_some_and(|k| !seen.insert(k.clone())) {return;}
                 let duration_ms = step
                     .take()
                     .zip(at)
                     .and_then(|(s, e)| e.checked_sub(s))
-                    .filter(|d| *d > 0)
-                    .map(|d| d as u64);
+                    .filter(|d| (0..=900_000).contains(d))
+                    .map(|d| d.max(500) as u64);
                 let output_tokens = usage["outputTokens"].as_u64().unwrap_or(0);
                 let cache_read_tokens = usage["cacheReadTokens"].as_u64().unwrap_or(0);
                 let cache_write_tokens = usage["cacheWriteTokens"].as_u64().unwrap_or(0);
@@ -176,12 +211,28 @@ pub(crate) fn parse_detail(path: &Path) -> Result<SessionTelemetryDetail, String
                 {
                     model = Some(m.into());
                 }
+                let call_provider = v
+                    .pointer("/data/message/source/provider")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or(model_provider.as_deref());
                 let content = v
                     .pointer("/data/message/content")
                     .unwrap_or(&v["data"]["content"]);
                 let visible = !crate::harnesses::extract_text_from_value(content).is_empty();
                 replies += usize::from(visible);
                 let tok_per_sec = duration_ms.map(|ms| output_tokens as f64 * 1000.0 / ms as f64);
+                let priced = model.as_deref().and_then(|m| {
+                    estimate_cost_and_cache_savings_usd(
+                        m,
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                        PriceContext::at(at).with_provider(call_provider),
+                    )
+                });
+                keys.push((key, priced.map(|(_, saved)| saved)));
                 calls.push(ModelCallRecord {
                     index: calls.len() + 1,
                     timestamp: at
@@ -204,7 +255,7 @@ pub(crate) fn parse_detail(path: &Path) -> Result<SessionTelemetryDetail, String
                     },
                     ttft_ms: None,
                     ttft_provenance: MetricProvenance::Unavailable,
-                    api_estimated_usd: None,
+                    api_estimated_usd: priced.map(|(cost, _)| cost),
                     tool_names: Vec::new(),
                 });
             }
@@ -226,6 +277,7 @@ pub(crate) fn parse_detail(path: &Path) -> Result<SessionTelemetryDetail, String
         .map(|c| u128::from(c.output_tokens))
         .sum();
     let avg = (duration > 0).then(|| timed_tokens as f64 * 1000.0 / duration as f64);
+    let cost = calls.iter().filter_map(|c| c.api_estimated_usd).reduce(|sum, usd| sum + usd);
     let summary = SessionTelemetrySummary {
         provider: "dsh".into(),
         source_origin: "dsh".into(),
@@ -257,8 +309,8 @@ pub(crate) fn parse_detail(path: &Path) -> Result<SessionTelemetryDetail, String
         } else {
             MetricProvenance::Measured
         },
-        api_estimated_usd: None,
-        cost_provenance: MetricProvenance::Unavailable,
+        api_estimated_usd: cost,
+        cost_provenance: if cost.is_some() { MetricProvenance::Estimated } else { MetricProvenance::Unavailable },
         avg_tok_per_sec: avg,
         speed_provenance: if avg.is_some() {
             MetricProvenance::Measured
@@ -271,11 +323,11 @@ pub(crate) fn parse_detail(path: &Path) -> Result<SessionTelemetryDetail, String
         tool_error_count: 0,
         notes: vec![],
     };
-    Ok(SessionTelemetryDetail {
+    Ok((SessionTelemetryDetail {
         summary,
         model_calls: calls,
         tool_calls: Vec::new(),
-    })
+    },keys))
 }
 
 #[cfg(test)]

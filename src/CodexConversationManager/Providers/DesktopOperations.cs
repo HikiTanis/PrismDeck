@@ -80,8 +80,12 @@ internal static class DesktopOperations
         }
         if (selected.Count == 0) throw new InvalidOperationException("Select conversations first.");
         if (request.action == "backup") {
+            if (request.includeDescendants) {
+                selected = selected.SelectMany(s => Closure(s, all)).Distinct().ToList();
+            }
             DesktopPackages.Create(projects.Where(p => p.Sessions.Any(selected.Contains)).ToList(), selected, request.includeFiles, request.output);
-            return Message(L("备份已保存：", "Backup saved: ") + request.output);
+            int subCount = selected.Count(s => s.IsSubagent);
+            return new { message = L("备份已保存：", "Backup saved: ") + request.output, count = selected.Count, subagentCount = subCount };
         }
         if (request.action == "archive" || request.action == "unarchive") {
             if (!BackendContext.IsDsh) throw new InvalidOperationException("Archive management is available for DSH.");
@@ -142,7 +146,7 @@ internal static class DesktopOperations
                             ProviderStorage.MarkProjectHandled(backup, path, modeProject);
             }
         } catch (Exception error) { throw new InvalidOperationException(error.Message + L("\n已确认完成的主对话：\n", "\nCompleted conversation roots:\n") + (completed.Count == 0 ? L("无", "None") : string.Join("\n", completed)), error); }
-        return Message(L("已处理 " + affected.Count + " 条对话。", "Deleted " + affected.Count + " conversation(s)."));
+        return new { message = L("已处理 " + affected.Count + " 条对话。", "Deleted " + affected.Count + " conversation(s)."), affectedIds = affected.Select(s => s.ThreadId).ToArray() };
     }
 
     private static List<SessionInfo> Closure(SessionInfo root, List<SessionInfo> all)

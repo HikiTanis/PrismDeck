@@ -5,7 +5,8 @@ import userEvent from "@testing-library/user-event";
 import App from "./App";
 import { demoCatalog, demoGateway } from "./demo";
 import { MiniRequestPulseBars, MiniSparkline } from "./UsageHistoryView";
-import { buildAgentTreeRows } from "./PopoverView";
+import { ModelPriceEditor } from "./ModelPriceEditor";
+import { PopoverView, buildAgentTreeRows } from "./PopoverView";
 import {
   UNLINKED_PROJECT_KEY,
   buildUnifiedVault,
@@ -91,13 +92,15 @@ test("Opt-in content search is disabled by default independently of telemetry an
   expect(document.documentElement.dataset.theme).toBe("dark");
 });
 
-test("Usage History view renders 4 KPI cards, 1:1 SVG chart, synced heatmap, model donut, and effort tiers", async () => {
+test("Usage History view renders 4 KPI cards, 1:1 SVG chart, synced heatmap, model donut, and 3 detail tabs", async () => {
   const user = userEvent.setup();
   const { container } = render(<App gateway={demoGateway} initialPage="history" />);
 
-  await screen.findByText(/输出 token/);
+  await screen.findByText(/总 token（输入/);
   expect(screen.getByText(/输入 token（含缓存）/)).toBeTruthy();
   expect(screen.getByText(/费用（API 估值）/)).toBeTruthy();
+  expect(screen.getByText(/缓存省/)).toBeTruthy();
+  expect(screen.getByText(/峰值 82 tok\/s/)).toBeTruthy();
   expect(screen.getByText(/推理强度与模型分布/)).toBeTruthy();
   expect(screen.getByText("xhigh")).toBeTruthy();
 
@@ -114,6 +117,92 @@ test("Usage History view renders 4 KPI cards, 1:1 SVG chart, synced heatmap, mod
 
   await user.click(screen.getByRole("button", { name: /模型明细/ }));
   expect((await screen.findAllByText("gemini-4-neon-xhigh")).length).toBeGreaterThanOrEqual(2);
+
+  await user.click(screen.getByRole("button", { name: /每日明细/ }));
+  expect(screen.getByRole("columnheader", { name: "缓存读取" })).toBeTruthy();
+  expect(screen.getByRole("columnheader", { name: "缓存写入" })).toBeTruthy();
+  expect(screen.getByRole("columnheader", { name: "费用估值" })).toBeTruthy();
+});
+
+test("model reference price editor distinguishes four token classes and accepts zero", async () => {
+  const user = userEvent.setup();
+  const save = vi.fn().mockResolvedValue(undefined);
+  const close = vi.fn();
+  const row = { model: "codex-auto-review", providers: ["codex"], requests: 1, inputTokens: 10, outputTokens: 1, cacheReadTokens: 0 };
+  render(<ModelPriceEditor row={row} lang="zh" close={close} save={save} />);
+  const dialog = screen.getByRole("dialog");
+  for (const [label, value] of [["新增输入","2"],["输出","4"],["缓存读取","0.5"],["缓存写入","0"]]) {
+    await user.type(within(dialog).getByRole("spinbutton", {name:label}), value);
+  }
+  await user.click(within(dialog).getByRole("button", {name:"保存"}));
+  expect(save).toHaveBeenCalledWith({input:2, output:4, cacheRead:0.5, cacheWrite:0});
+  expect(close).toHaveBeenCalledOnce();
+});
+
+test("daily history uses one report for the active provider and refreshes cockpit after reference price edit", async () => {
+  const user = userEvent.setup();
+  const getUsageHistory = vi.fn(demoGateway.getUsageHistory!.bind(demoGateway));
+  const getTelemetry = vi.fn(demoGateway.getTelemetry!.bind(demoGateway));
+  const saveReferencePrice = vi.fn().mockResolvedValue(undefined);
+  render(
+    <App
+      gateway={{ ...demoGateway, getUsageHistory, getTelemetry, saveReferencePrice }}
+      initialPage="history"
+    />,
+  );
+  await user.click(await screen.findByRole("button", { name: /每日明细/ }));
+  await screen.findByText(/每日用量明细 · 全部来源/);
+  expect(screen.queryByLabelText("每日明细账本")).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Codex" }));
+  await screen.findByText(/每日用量明细 · Codex/);
+  expect(getUsageHistory).toHaveBeenLastCalledWith("30d", "codex");
+
+  // Saving a reference price should trigger cockpit telemetry refresh too
+  const telemetryBefore = getTelemetry.mock.calls.length;
+  const unpricedHistory = vi.fn(async () => {
+    const base = await demoGateway.getUsageHistory!("30d", "all");
+    return {
+      ...base,
+      models: [
+        {
+          model: "custom-model",
+          providers: ["codex"],
+          requests: 3,
+          outputTokens: 1000,
+          inputTokens: 5000,
+          cacheReadTokens: 0,
+          unpricedRequests: 3,
+          apiEstimatedUsd: null,
+        },
+      ],
+    };
+  });
+  cleanup();
+  render(
+    <App
+      gateway={{
+        ...demoGateway,
+        getUsageHistory: unpricedHistory,
+        getTelemetry,
+        saveReferencePrice,
+      }}
+      initialPage="history"
+    />,
+  );
+  await user.click(await screen.findByRole("button", { name: /模型明细/ }));
+  await user.click(await screen.findByRole("button", { name: "设置参考价" }));
+  const dialog = screen.getByRole("dialog");
+  for (const [label, value] of [["新增输入", "1"], ["输出", "2"], ["缓存读取", "0.2"], ["缓存写入", "0"]]) {
+    await user.type(within(dialog).getByRole("spinbutton", { name: label }), value);
+  }
+  await user.click(within(dialog).getByRole("button", { name: "保存" }));
+  expect(saveReferencePrice).toHaveBeenCalledWith("custom-model", {
+    input: 1,
+    output: 2,
+    cacheRead: 0.2,
+    cacheWrite: 0,
+  });
+  expect(getTelemetry.mock.calls.length).toBeGreaterThan(telemetryBefore);
 });
 
 test("MiniSparkline breaks into separate SVG path segments across null speed gaps instead of drawing 0", () => {
@@ -452,4 +541,343 @@ test("Cross-source delete reviews each source separately, preserves shared proje
     ([r]) => r.action === "delete" && r.provider === "codex",
   );
   expect(codexDeletes).toHaveLength(1);
+});
+
+test("PopoverView exposes top drag-region grip bar, displays multi-agent counts, and renders per-agent live rates", async () => {
+  const api: Gateway = {
+    ...demoGateway,
+    async getLiveState() {
+      const base = await demoGateway.getLiveState!();
+      return {
+        ...base,
+        active: true,
+        provider: "codex",
+        sessionId: "main-demo",
+        outputTokPerSec: 128.4,
+        speedProvenance: "measured",
+        generatingCount: 2,
+        toolCount: 1,
+        agentRates: {
+          "codex:main-demo": 72.5,
+          "antigravity:ag-demo": 55.9,
+        },
+      };
+    },
+    async getUsageHistory(range, prov) {
+      const rep = await demoGateway.getUsageHistory!(range, prov);
+      return {
+        ...rep,
+        agents: [
+          {
+            provider: "codex",
+            sessionId: "main-demo",
+            parentId: null,
+            title: "Main Codex",
+            projectTitle: "demo",
+            sessionPath: "main.jsonl",
+            model: "gpt-6.2-astra",
+            effort: "ultra",
+            isSubagent: false,
+            active: true,
+            perfScore: 800,
+            liveTokPerSec: null,
+            outputTokens: 1000,
+            inputTokens: 10000,
+            updatedMs: Date.now(),
+          },
+          {
+            provider: "antigravity",
+            sessionId: "ag-demo",
+            parentId: null,
+            title: "AG Session",
+            projectTitle: "demo",
+            sessionPath: "ag.db",
+            model: "gemini-4-neon-xhigh",
+            effort: "xhigh",
+            isSubagent: false,
+            active: true,
+            perfScore: 760,
+            liveTokPerSec: null,
+            outputTokens: 800,
+            inputTokens: 8000,
+            updatedMs: Date.now(),
+          },
+        ],
+      };
+    },
+  };
+  const { container } = render(<PopoverView customApi={api} />);
+  expect(await screen.findByText(/生成中 2 · 工具 1/)).toBeTruthy();
+  expect(await screen.findByText("72.5")).toBeTruthy();
+  expect(await screen.findByText("55.9")).toBeTruthy();
+  const dragBar = container.querySelector(".pop-drag-bar[data-drag-handle]");
+  expect(dragBar).toBeTruthy();
+});
+
+test("Maintenance menu hides unsupported actions on native providers and never reroutes DSH repair to Codex", async () => {
+  const user = userEvent.setup();
+  const operate = vi.fn(async () => ({ message: "ok" }) as never);
+  render(<App gateway={{ ...demoGateway, operate }} initialPage="manage" />);
+
+  // Switch filter to OpenCode -> menu should NOT expose 检查修复 or 中断恢复
+  await user.click(await screen.findByRole("button", { name: /^OpenCode/ }));
+  await user.click(screen.getByRole("button", { name: "设置与维护" }));
+  expect(screen.queryByRole("button", { name: "检查修复" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "中断恢复" })).toBeNull();
+  expect(screen.getByText(/无需修复或中断恢复/)).toBeTruthy();
+
+  // Switch filter to DSH -> menu exposes 中断恢复 (for DSH), NOT 检查修复 (which used to reroute to Codex)
+  await user.click(screen.getByRole("button", { name: /^DSH/ }));
+  await user.click(screen.getByRole("button", { name: "设置与维护" }));
+  expect(screen.queryByRole("button", { name: "检查修复" })).toBeNull();
+  expect(screen.getByRole("button", { name: "中断恢复" })).toBeTruthy();
+
+  // Switch filter to Codex -> menu exposes 检查修复 (for Codex), NOT 中断恢复 (which used to reroute to Antigravity)
+  await user.click(screen.getByRole("button", { name: /^Codex/ }));
+  await user.click(screen.getByRole("button", { name: "设置与维护" }));
+  expect(screen.getByRole("button", { name: "检查修复" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "中断恢复" })).toBeNull();
+});
+
+test("Unified vault allows independent OpenCode/Claude subagent backup groups and disambiguates colliding session IDs", async () => {
+  const { summarizeSelection } = await import("./unifiedVault");
+  const catalogs: Partial<Record<"claude-code" | "opencode", Catalog>> = {
+    "claude-code": {
+      provider: "claude-code",
+      home: "C:\\.claude",
+      warnings: [],
+      projects: [
+        {
+          id: "p1",
+          title: "demo",
+          path: "E:\\work\\demo",
+          sessions: [
+            {
+              id: "shared",
+              title: "Main",
+              path: "projects/-demo/shared.jsonl",
+              archived: false,
+              subagent: false,
+              updated: "2026-12-07 01:00",
+              bytes: 100,
+              source: "Claude Code",
+              compressed: false,
+            },
+            {
+              id: "shared::subagent::agent-1",
+              parentId: "shared",
+              title: "Sub 1",
+              path: "projects/-demo/shared/subagents/agent-1.jsonl",
+              archived: false,
+              subagent: true,
+              updated: "2026-12-07 01:01",
+              bytes: 50,
+              source: "Claude Code",
+              compressed: false,
+            },
+            // Even if a legacy catalog ever returned colliding raw IDs on distinct paths, keys remain unique!
+            {
+              id: "shared",
+              title: "Duplicate Path Guard",
+              path: "projects/-demo/shared/subagents/agent-2.jsonl",
+              archived: false,
+              subagent: true,
+              updated: "2026-12-07 01:02",
+              bytes: 50,
+              source: "Claude Code",
+              compressed: false,
+            },
+          ],
+        },
+      ],
+    },
+    opencode: {
+      provider: "opencode",
+      home: "C:\\.opencode",
+      warnings: [],
+      projects: [
+        {
+          id: "ocp",
+          title: "demo",
+          path: "E:\\work\\demo",
+          sessions: [
+            {
+              id: "oc-child",
+              parentId: "oc-parent",
+              title: "OpenCode Subagent",
+              path: "opencode.db#oc-child",
+              archived: false,
+              subagent: true,
+              updated: "2026-12-07 01:05",
+              bytes: 80,
+              source: "OpenCode",
+              compressed: false,
+            },
+          ],
+        },
+      ],
+    },
+  };
+
+  const vault = buildUnifiedVault(catalogs, "zh");
+  const sessions = vault.projects[0].sessions;
+  expect(sessions).toHaveLength(4);
+  expect(new Set(sessions.map((s) => s.key)).size).toBe(4);
+
+  const subSelection = new Set(sessions.filter((s) => s.session.subagent).map((s) => s.key));
+  const summary = summarizeSelection(subSelection, sessions, vault.byKey);
+  expect(summary.backupGroups.map((g) => g.provider).sort()).toEqual(["claude-code", "opencode"]);
+  expect(summary.backupGroups.reduce((sum, g) => sum + g.sessions.length, 0)).toBe(3);
+});
+
+test("Single-source backup summary matches single subagent, parent with descendants, and combined parent+child selection", async () => {
+  const user = userEvent.setup();
+  const operate = vi.fn(async () => ({ message: "ok" }) as never);
+  const claudeCat: Catalog = {
+    provider: "claude-code",
+    home: "C:\\.claude",
+    warnings: [],
+    projects: [
+      {
+        id: "p1",
+        title: "TreeProj",
+        path: "E:\\work\\tree",
+        canBackupFiles: false,
+        sessions: [
+          {
+            id: "parent-1",
+            title: "Parent Session",
+            path: "projects/-tree/parent-1.jsonl",
+            archived: false,
+            subagent: false,
+            updated: "2026-12-07 01:00",
+            bytes: 300,
+            source: "Claude Code",
+            compressed: false,
+          },
+          {
+            id: "parent-1::subagent::agent-1",
+            parentId: "parent-1",
+            title: "Child Agent 1",
+            path: "projects/-tree/parent-1/subagents/agent-1.jsonl",
+            archived: false,
+            subagent: true,
+            updated: "2026-12-07 01:01",
+            bytes: 100,
+            source: "Claude Code",
+            compressed: false,
+          },
+          {
+            id: "parent-1::subagent::agent-2",
+            parentId: "parent-1",
+            title: "Child Agent 2",
+            path: "projects/-tree/parent-1/subagents/agent-2.jsonl",
+            archived: false,
+            subagent: true,
+            updated: "2026-12-07 01:02",
+            bytes: 100,
+            source: "Claude Code",
+            compressed: false,
+          },
+        ],
+      },
+    ],
+  };
+  const api: Gateway = {
+    ...demoGateway,
+    operate,
+    async read<T>(req: import("./types").ReadRequest): Promise<T> {
+      if (req.action === "list") {
+        return (
+          req.provider === "claude-code"
+            ? claudeCat
+            : { provider: req.provider, home: "", projects: [], warnings: [] }
+        ) as T;
+      }
+      return demoGateway.read<T>(req);
+    },
+  };
+  render(<App gateway={api} initialPage="manage" />);
+
+  // Case 1: Parent only selected -> default expands to 1 main + 2 subagents = 3!
+  await user.click(await screen.findByRole("checkbox", { name: "选择 Parent Session" }));
+  await user.click(screen.getByRole("button", { name: "备份所选对话…" }));
+  let dialog = screen.getByRole("dialog", { name: "创建备份" });
+  expect(within(dialog).getByText("本次备份 3 条对话")).toBeTruthy();
+  expect(within(dialog).getByText(/主对话 1 条 · 子代理 2 条/)).toBeTruthy();
+  await user.click(within(dialog).getByRole("checkbox", { name: /同时包含关联子代理/ }));
+  expect(within(dialog).getByText("本次备份 1 条对话")).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "关闭操作窗口" }));
+
+  // Case 2: Single subagent only -> summary MUST show 1 (never 0!).
+  await user.click(screen.getByRole("checkbox", { name: "选择 Parent Session" }));
+  await user.click(screen.getByRole("button", { name: /子代理\s*2/ }));
+  await user.click(await screen.findByRole("checkbox", { name: "选择 Child Agent 1" }));
+  await user.click(screen.getByRole("button", { name: "备份所选对话…" }));
+  dialog = screen.getByRole("dialog", { name: "创建备份" });
+  expect(within(dialog).getByText("本次备份 1 条对话")).toBeTruthy();
+  expect(within(dialog).getByText(/主对话 0 条 · 子代理 1 条/)).toBeTruthy();
+  await user.click(screen.getByRole("button", { name: "关闭操作窗口" }));
+
+  // Case 3: Both parent + child selected -> deduplicated total is 3 (1 main + 2 subagents).
+  await user.click(screen.getByRole("button", { name: /主对话\s*1/ }));
+  await user.click(await screen.findByRole("checkbox", { name: "选择 Parent Session" }));
+  await user.click(screen.getByRole("button", { name: "备份所选对话…" }));
+  dialog = screen.getByRole("dialog", { name: "创建备份" });
+  expect(within(dialog).getByText("本次备份 3 条对话")).toBeTruthy();
+});
+
+test("Single-source delete preview discloses cross-source folder references and blocks project deletion until switched to Keep", async () => {
+  const user = userEvent.setup();
+  const operate = vi.fn(async (req) => {
+    if (req.action === "planDelete" && req.projectMode !== "none") {
+      return {
+        token: "tok-blocked",
+        sessions: [{ id: "main-demo", title: "Codex Main", subagent: false }],
+        paths: ["D:/Projects/demo"],
+        remaining: 3,
+        externalRemaining: 3,
+        externalRefs: [{ provider: "dsh", count: 3 }],
+        unknownProviders: ["claude-code"],
+        projectBlocked: true,
+        projectBlockReason: "其他来源仍有对话引用此目录（DSH 3 条），已阻止删除项目目录。",
+      } as never;
+    }
+    if (req.action === "planDelete") {
+      return {
+        token: "tok-keep",
+        sessions: [{ id: "main-demo", title: "Codex Main", subagent: false }],
+        paths: [],
+        remaining: 0,
+      } as never;
+    }
+    return { message: "Deleted conversations only" } as never;
+  });
+  render(<App gateway={{ ...demoGateway, operate }} initialPage="manage" />);
+
+  // Filter to Codex + All (including archived) so selecting BOTH main conversations enables project folder mode!
+  await user.click(await screen.findByRole("button", { name: /^Codex/ }));
+  await user.click(screen.getByRole("button", { name: /^全部 \(2\)/ }));
+  await user.click(await screen.findByRole("checkbox", { name: "选择 Codex 对话管理功能" }));
+  await user.click(screen.getByRole("checkbox", { name: "选择 Codex 已归档的界面方案" }));
+  await user.click(screen.getByRole("button", { name: "删除所选" }));
+  const dialog = screen.getByRole("dialog");
+
+  // Switch project mode to Recycle Bin -> review shows DSH 3 refs + unknown Claude Code + disables confirmation button!
+  await user.click(within(dialog).getByRole("combobox", { name: "关联项目目录" }));
+  await user.click(screen.getByRole("option", { name: "移入 Windows 回收站" }));
+  await user.click(within(dialog).getByRole("button", { name: "核对删除范围" }));
+  expect(await within(dialog).findByText(/其中其他来源引用：DSH 3 条/)).toBeTruthy();
+  expect(within(dialog).getByText(/未核实来源（索引不完整）：Claude Code/)).toBeTruthy();
+  const confirmBtn = within(dialog).getByRole("button", { name: "确认移入回收站" }) as HTMLButtonElement;
+  expect(confirmBtn.disabled).toBe(true);
+
+  // Switch back to Keep -> deleting conversations alone succeeds cleanly!
+  await user.click(within(dialog).getByRole("combobox", { name: "关联项目目录" }));
+  await user.click(screen.getByRole("option", { name: "保留" }));
+  await user.click(within(dialog).getByRole("button", { name: "核对删除范围" }));
+  const enabledBtn = (await within(dialog).findByRole("button", { name: "确认移入回收站" })) as HTMLButtonElement;
+  expect(enabledBtn.disabled).toBe(false);
+  await user.click(enabledBtn);
+  await screen.findByText("Deleted conversations only");
 });

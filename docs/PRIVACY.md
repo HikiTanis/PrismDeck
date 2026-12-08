@@ -1,56 +1,68 @@
-# Privacy
+# Privacy & Local Data Boundaries
 
-PrismDeck (formerly AI Conversation Manager) is **local-first**. It has no analytics, telemetry upload, advertising, user accounts, cloud sync, or credential harvesting.
+[简体中文](PRIVACY.zh-CN.md) · **English**
 
-## Network activity (and Air-Gap offline mode)
+PrismDeck (formerly AI Conversation Manager) is **local-first**. It has no telemetry upload, no analytics, no advertising, no user accounts, no cloud sync, and no credential harvesting.
 
-By default, the application only makes optional outbound requests in two narrow cases:
+---
 
-1. **In-app update checks** (can be disabled individually in the Updates dialog or globally via **Air-Gap Offline Mode**): reads public release metadata from `https://github.com/HikiTanis/ai-conversation-manager` / GitHub API to check for stable updates. No conversation content, paths, or machine identifiers are sent.
-2. **Installer WebView2 bootstrap** (Setup.exe only): if Microsoft Edge WebView2 Runtime is missing on Windows, the NSIS installer may download the official Microsoft WebView2 bootstrapper.
+## Network Activity & Air-Gap Offline Mode
 
-Starting in beta.2, enabling local usage monitoring watches the six configured session stores for changes, including OpenCode database and WAL updates. This monitoring works offline. Turning usage monitoring off stops the watcher. PrismDeck-only archive choices are stored separately in the application data directory in `vault.sqlite`, keyed by source, data home and session ID.
+PrismDeck makes optional network requests only in three narrow, transparent cases:
 
-Beta.2 also supports local raw transcript packages for Claude Code, Gemini CLI and OpenCode. Claude Code and Gemini CLI original-path restore skips matching files and stops on conflicting content. Moving one of their transcripts to trash renames its file inside the source data directory. Explicit purge removes the trash file.
+1. **In-app update checks** (can be disabled in the Updates dialog or globally via **Air-Gap Offline Mode**): reads public release metadata from `https://github.com/HikiTanis/PrismDeck` (with legacy redirect compatibility for `HikiTanis/ai-conversation-manager`) to check for new **stable** releases. No conversation content, file paths, or machine identifiers are sent.
+2. **Optional OpenCode local SSE stream** (off unless enabled by the user; disabled in **Air-Gap Offline Mode**): connects only to the address configured by the user (default loopback `http://127.0.0.1:4096`) to receive live text deltas.
+3. **Installer WebView2 bootstrap** (`Setup.exe` only): if Microsoft Edge WebView2 Runtime is missing on Windows, the NSIS installer may download the official Microsoft WebView2 bootstrapper.
 
-OpenCode imports are transactional SQLite writes. A recoverable deletion stores the selected session tree in the same database, in `prismdeck_trash_v1`. Explicit purge removes that entry. Export a separate package to keep a copy outside the database.
+Enabling **Air-Gap Offline Mode** in Search & Privacy disables both update checks and OpenCode SSE immediately. Local file/WAL monitoring for all six harnesses continues to work completely offline; turning off usage monitoring stops all filesystem watchers.
 
-If you enable OpenCode SSE, PrismDeck connects to the server address you configure (default `http://127.0.0.1:4096`). It estimates live output speed from the last four seconds of text deltas. **Air-Gap Offline Mode** disables the SSE connection and update checks.
+---
 
-## Zero-credential quota observation
+## Zero-Credential Quota Observation
 
-PrismDeck **never reads browser cookies, OAuth tokens, API keys, or login credentials** from Codex, Claude Code, Antigravity, OpenCode, Gemini CLI, or DSH:
+PrismDeck **never reads browser cookies, OAuth tokens, API keys, or login credentials** from Codex, Antigravity, DSH, OpenCode, Claude Code, or Gemini CLI:
 
-- **Codex quotas**: read locally from Codex's own `rate_limits` records in local rollout files.
-- **Claude Code quotas**: read only from a local JSON file (`~/.claude/prismdeck-statusline.json` or user-specified path) if the user explicitly configures Claude Code's statusline hook.
+- **Codex quotas**: read locally from Codex's own `rate_limits` fields inside local rollout logs.
+- **Claude Code quotas**: read only from a local JSON file (`~/.claude/prismdeck-statusline.json` or a user-specified path) if the user explicitly configures Claude Code's statusline hook.
 
-## Local data the application can read
+---
 
-Depending on detected installations and user-selected data roots, PrismDeck can read local files from:
+## Local Data PrismDeck Can Read
 
-- **Codex**: session JSONL and compressed `.jsonl.zst` files, SQLite task index (`sqlite/codex.db` / `codex-dev.db`), desktop project/task state, sidebar cache records, and project files selected for `.codexproject` backup.
-- **Google Antigravity**: local SQLite conversation/summary databases (`%USERPROFILE%\.gemini\antigravity`) and project files selected for `.agproject` backup.
-- **DeepSeek Harness (DSH)**: workspace metadata, session v4 JSONL/multi-frame Zstd logs, parent relationships, archive state, and project files selected for `.dshproject` backup.
-- **OpenCode** (read-only in v3.0.0-beta.1): local SQLite `opencode.db` / `storage/` JSON message records and optional loopback local server status.
-- **Claude Code** (read-only in v3.0.0-beta.1): local `~/.claude/projects/**/*.jsonl` sessions, subagent logs, and optional user-configured statusline JSON.
-- **Gemini CLI** (read-only in v3.0.0-beta.1): local `~/.gemini/tmp/*/chats/session-*.json` sessions and project mapping files (kept separate from Antigravity).
+Depending on detected installations and user-configured data homes, PrismDeck can read:
 
-For Codex, inspection, backup, dry-run, `.jsonl.zst` decoding, and import run in the built-in native engine. Conversation deletion and supported legacy-sidebar repair invoke a locally available **Codex CLI 0.148.0+** (or compatible runtime bundled with Codex Desktop / VS Code extension) via its app-server protocol; PrismDeck never uses it to submit prompts or invoke models.
+- **Codex**: session `.jsonl` and compressed `.jsonl.zst` rollouts, SQLite task index (`sqlite/codex.db` / `codex-dev.db`), desktop project/task state, sidebar cache records, and project files explicitly selected for `.codexproject` backup.
+- **Google Antigravity**: local SQLite conversation/summary databases (`%USERPROFILE%\.gemini\antigravity`, including step generation metadata when resolving missing transcript model IDs and multi-root `workspace_uris`) and project files selected for `.agproject` backup.
+- **DeepSeek Harness (DSH)**: workspace metadata, `session v4` `.jsonl` / multi-frame `.jsonl.zstd` logs, parent relationships, archive state, and project files selected for `.dshproject` backup.
+- **OpenCode**: local SQLite `opencode.db` (and its WAL file) / legacy `storage/` JSON message records, plus optional loopback local server SSE events.
+- **Claude Code**: local `~/.claude/projects/**/*.jsonl` main and subagent transcripts, plus an optional user-configured statusline JSON file.
+- **Gemini CLI**: local `~/.gemini/tmp/*/chats/session-*.json` and `*.jsonl` (`$set` patch) sessions plus `~/.gemini/projects.json` (strictly separated from Antigravity).
 
-## Local data the application can write
+For Codex, inspection, backup, dry-run, `.jsonl.zst` decoding, and import run inside the built-in native C# engine. Official conversation deletion and supported legacy-sidebar repair invoke a locally available **Codex CLI 0.148.0+** (or compatible desktop/VS Code runtime) via its local app-server protocol; PrismDeck never uses it to send prompts or call models.
 
-- **App preferences & caches**:
-  - WebView preferences and update staging files under `%LOCALAPPDATA%\io.github.hikitanis.aiconversationmanager\`.
-  - Desktop preview snapshots under `%LOCALAPPDATA%\CodexConversationManager\PreviewCache-v1` (unencrypted, 24-hour expiration, ~512 MiB cleanup budget; source changes or deletion invalidate reuse).
-  - Privacy settings and the opt-in SQLite FTS5 search index under `%LOCALAPPDATA%\PrismDeck\`. Aggregated usage reports are cached in memory.
-- **User-initiated writes in the published beta (Codex / Antigravity / DSH)**:
-  - Formal backup packages (`.codexchat`/`.codexproject`, `.agchat`/`.agproject`, `.dshchat`/`.dshproject`) written only to user-selected output paths.
-  - App-trash records and pre-write safety copies stored inside the respective provider's active data directory until restored or permanently purged.
-  - Import, archive, deletion, and recovery mutations inside the selected writable provider's data directory, or user-confirmed project folder restoration/removal.
-- **Read-only beta sources (`OpenCode`, `Claude Code`, `Gemini CLI`)**: PrismDeck does **not** modify, archive, or delete their native data files in `v3.0.0-beta.1`.
+---
 
-## Sensitive content warning
+## Local Data PrismDeck Can Write
 
-Formal backups, overwrite recovery ZIPs, app-trash entries, preview caches, and the local FTS5 search index are **not encrypted**. They may contain prompts, assistant responses, tool outputs, source code, local paths, environment details, credentials, and secrets.
+### Application Preferences, Caches & Local Databases
+- `%LOCALAPPDATA%\io.github.hikitanis.aiconversationmanager\`: WebView preferences and in-app updater staging/logs.
+- `%LOCALAPPDATA%\CodexConversationManager\PreviewCache-v1\`: unencrypted desktop preview snapshots (24-hour TTL, ~512 MiB cleanup budget; invalidated on source change or deletion).
+- `%LOCALAPPDATA%\PrismDeck\`:
+  - Privacy settings and optional SQLite FTS5 search index (covering all 6 harnesses, updated only on demand).
+  - `usage-history.sqlite`: persistent per-response telemetry metadata cache (log paths, session IDs, timestamps, model, token counts, derived metrics — **no conversation text**). Close PrismDeck and delete this file and its `-wal`/`-shm` sidecars to clear it.
+  - `model-prices.sqlite`: user-entered custom model reference prices from Usage History (applied locally to otherwise unpriced requests across all 6 sources alongside bundled Agent Speed, CC Switch, and `models.dev` price snapshots).
+  - `vault.sqlite`: PrismDeck-local archive states (keyed by provider, home, and session ID) for providers that do not carry a native archive flag (`OpenCode`, `Claude Code`, `Gemini CLI`).
 
-Store backup packages securely, encrypt them before transmitting over untrusted channels, and permanently remove copies you no longer need. Never attach real data roots, backup packages, session files, SQLite databases, access tokens, or unredacted screenshots to public issues.
+### User-Initiated Writes to Harness Stores & Output Paths
+- **Formal backup packages** (`.codexchat`/`.codexproject`, `.agchat`/`.agproject`, `.dshchat`/`.dshproject`, `.opencodechat`, `.claude-codechat`, `.gemini-clichat`) written only to user-chosen file paths.
+- **Codex / Antigravity / DSH**: import, archive, deletion, app-trash records, pre-write safety snapshots inside the provider's data directory, and user-confirmed project-folder restoration or deletion (protected by the cross-provider shared-directory guard).
+- **OpenCode**: transactional SQLite writes into initialized `opencode.db`; recoverable deletion stores the deleted session tree in `prismdeck_trash_v1` inside `opencode.db` until restored or explicitly purged.
+- **Claude Code & Gemini CLI**: original-path restore (skipping identical files and stopping on conflicting content); recoverable deletion renames files in place to `.prismdeck-trash-<hex>` under a cross-process `.prismdeck-trash.lock` until restored or explicitly purged.
+
+---
+
+## Sensitive Content Warning
+
+Formal backup packages, overwrite recovery ZIPs, app-trash entries, preview caches, and the local FTS5 search index are **not encrypted**. They may contain prompts, assistant responses, tool outputs, source code, local paths, and credentials/secrets.
+
+Store backups securely, encrypt them before transmitting over untrusted channels, and purge copies you no longer need. Never attach real data roots, backup packages, session logs, SQLite databases, access tokens, or unredacted screenshots to public issues.

@@ -81,6 +81,12 @@ test("project search preserves conversation selection and full backup includes i
   await user.clear(search);
   await user.click(screen.getByRole("button", { name: "备份所选对话…" }));
   const dialog = screen.getByRole("dialog", { name: "创建备份" });
+  // Default includes related descendants (1 main + 1 subagent = 2) so deleting later never drops un-backed-up children.
+  expect(within(dialog).getByText("本次备份 2 条对话")).toBeTruthy();
+  expect(within(dialog).getByText(/主对话 1 条 · 子代理 1 条/)).toBeTruthy();
+  await user.click(
+    within(dialog).getByRole("checkbox", { name: /同时包含关联子代理/ }),
+  );
   expect(within(dialog).getByText("本次备份 1 条对话")).toBeTruthy();
   await user.click(within(dialog).getByRole("button", { name: "项目 + 对话" }));
   expect(within(dialog).getByText("本次备份 3 条对话")).toBeTruthy();

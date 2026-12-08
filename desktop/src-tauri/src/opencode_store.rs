@@ -94,9 +94,36 @@ fn normalized(mut d: Value) -> Value {
     d
 }
 fn restore(c: &Connection, dumps: &[Value]) -> Result<usize> {
+    // Order ancestors before descendants so foreign keys on session(parent_id) always succeed on empty DBs.
+    let mut by_id = std::collections::HashMap::<String, usize>::new();
+    for (idx, d) in dumps.iter().enumerate() {
+        let id = ident(&d["session"], "id")?;
+        if by_id.insert(id, idx).is_some() {
+            return Err("Duplicate session in package".into());
+        }
+    }
+    let depth_of = |start: usize| -> usize {
+        let mut depth = 0usize;
+        let mut cur = dumps[start]["session"]["parent_id"].as_str();
+        while let Some(pid) = cur {
+            if depth >= dumps.len() {
+                break;
+            }
+            let Some(&pidx) = by_id.get(pid) else {
+                break;
+            };
+            depth += 1;
+            cur = dumps[pidx]["session"]["parent_id"].as_str();
+        }
+        depth
+    };
+    let mut order: Vec<usize> = (0..dumps.len()).collect();
+    order.sort_by_key(|&i| (depth_of(i), i));
+
     let mut pending = Vec::new();
     let mut seen = BTreeSet::new();
-    for d in dumps {
+    for idx in order {
+        let d = &dumps[idx];
         let session = &d["session"];
         let id = ident(session, "id")?;
         if !seen.insert(id.clone()) {
@@ -186,20 +213,41 @@ pub(crate) fn import(home: &Path, dumps: &[Value], apply: bool) -> Result<Value>
 }
 
 const BIN: &str = "prismdeck_trash_v1";
-fn selected(c: &Connection, ids: &[String]) -> Result<Vec<Value>> {
+
+/// Expand selected OpenCode session IDs to include all recursive descendant child sessions,
+/// ordered parent-before-child so backup and delete scopes stay 100% identical.
+pub(crate) fn expand_family_ids(c: &Connection, ids: &[String]) -> Result<Vec<String>> {
     if ids.is_empty() {
         return Err("请选择会话".into());
     }
-    let mut set = BTreeSet::new();
+    let mut best_depth = std::collections::HashMap::<String, i64>::new();
     for id in ids {
         if !has(c, "session", "id", id)? {
             return Err("会话列表已变化".into());
         }
-        let mut q=c.prepare("WITH RECURSIVE family(id) AS (SELECT id FROM session WHERE id=?1 UNION SELECT s.id FROM session s JOIN family f ON s.parent_id=f.id) SELECT id FROM family")?;
-        for row in q.query_map([id], |r| r.get::<_, String>(0))? {
-            set.insert(row?);
+        let mut q = c.prepare(
+            "WITH RECURSIVE family(id, depth) AS (
+                SELECT id, 0 FROM session WHERE id=?1
+                UNION
+                SELECT s.id, f.depth + 1 FROM session s JOIN family f ON s.parent_id = f.id
+             )
+             SELECT id, MIN(depth) FROM family GROUP BY id",
+        )?;
+        for row in q.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (sid, depth) = row?;
+            best_depth
+                .entry(sid)
+                .and_modify(|d| *d = (*d).min(depth))
+                .or_insert(depth);
         }
     }
+    let mut ordered: Vec<(i64, String)> = best_depth.into_iter().map(|(id, d)| (d, id)).collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(ordered.into_iter().map(|(_, id)| id).collect())
+}
+
+fn selected(c: &Connection, ids: &[String]) -> Result<Vec<Value>> {
+    let set = expand_family_ids(c, ids)?;
     let mut dumps = Vec::new();
     for id in set {
         for (table, col) in [
@@ -217,6 +265,7 @@ fn selected(c: &Connection, ids: &[String]) -> Result<Vec<Value>> {
             (
                 "session",
                 &[
+                    "session",
                     "message",
                     "session_message",
                     "todo",

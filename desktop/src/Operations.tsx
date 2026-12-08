@@ -77,6 +77,11 @@ type DeletePlan = {
   sessions: { id: string; title: string; subagent: boolean }[];
   paths: string[];
   remaining: number;
+  externalRemaining?: number;
+  externalRefs?: { provider: string; count: number }[];
+  unknownProviders?: string[];
+  projectBlocked?: boolean;
+  projectBlockReason?: string;
 };
 type RepairPlan = {
   diagnostic?: string;
@@ -130,6 +135,7 @@ export function Operations({
   const nativeTranscript = effectiveProvider === "claude-code" || effectiveProvider === "gemini-cli" || effectiveProvider === "opencode";
   const originalIdentity = antigravity || nativeTranscript;
   const [files, setFiles] = useState(false),
+    [includeDescendants, setIncludeDescendants] = useState(true),
     [output, setOutput] = useState("");
   const [projects, setProjects] = useState<string[]>([]);
   const [packagePath, setPackage] = useState(""),
@@ -178,15 +184,40 @@ export function Operations({
   const selectedProjects = projects.filter((id) =>
     allowedProjects.some((p) => p.id === id),
   );
-  const backupScope =
+  const allCatalogSessions =
     effectiveCatalog?.projects.flatMap((p) =>
-      p.sessions.filter((s) =>
-        files
-          ? selectedProjects.includes(p.id)
-          : !s.subagent &&
-            (active?.ids.includes(s.id) || selectedProjects.includes(p.id)),
-      ),
+      p.sessions.map((s) => ({ projectId: p.id, session: s })),
     ) || [];
+  const backupScope = (() => {
+    if (!effectiveCatalog) return [];
+    if (files) {
+      return allCatalogSessions
+        .filter((item) => selectedProjects.includes(item.projectId))
+        .map((item) => item.session);
+    }
+    const picked = new Set<string>(active?.ids || []);
+    for (const item of allCatalogSessions) {
+      if (selectedProjects.includes(item.projectId) && !item.session.subagent) {
+        picked.add(item.session.id);
+      }
+    }
+    if (includeDescendants && picked.size > 0) {
+      let prevSize = 0;
+      while (picked.size !== prevSize) {
+        prevSize = picked.size;
+        for (const item of allCatalogSessions) {
+          if (item.session.parentId && picked.has(item.session.parentId)) {
+            picked.add(item.session.id);
+          }
+        }
+      }
+    }
+    return allCatalogSessions
+      .filter((item) => picked.has(item.session.id))
+      .map((item) => item.session);
+  })();
+  const backupMainCount = backupScope.filter((s) => !s.subagent).length;
+  const backupSubagentCount = backupScope.length - backupMainCount;
   const backupBytes = backupScope.reduce((sum, s) => sum + s.bytes, 0);
   function expectedNames(paths: string[]) {
     return paths
@@ -449,6 +480,7 @@ export function Operations({
             ids: row.group.ids,
             projectIds: [],
             includeFiles: false,
+            includeDescendants,
             output: row.output,
           });
           rows = rows.map((r, idx) =>
@@ -694,6 +726,7 @@ export function Operations({
     const groups = next.groups && next.groups.length > 0 ? next.groups : null;
     if (next.action === "backup" && groups && groups.length > 1) {
       setActive(next);
+      setIncludeDescendants(true);
       setMultiBackupRows(
         groups.map((g) => ({
           group: g,
@@ -757,6 +790,7 @@ export function Operations({
     if (next.action === "backup") {
       setProjects(next.initialProjectIds ? [...next.initialProjectIds] : []);
       setFiles(Boolean(next.initialFiles));
+      setIncludeDescendants(true);
       setOutput("");
     }
     show();
@@ -904,9 +938,26 @@ export function Operations({
       });
     }
     if (antigravity && action === "trashProject")
-      void run<{ path: string; token: string }>(
+      void run<{
+        path: string;
+        token: string;
+        projectBlocked?: boolean;
+        projectBlockReason?: string;
+      }>(
         { action: "planTrashProject", id: item.id },
-        (result) => confirm(result.path, result.token),
+        (result) => {
+          if (result.projectBlocked) {
+            setError(
+              result.projectBlockReason ||
+                t(
+                  "其他来源仍引用该目录或索引不完整，已阻止处理项目目录。",
+                  "Another source references this folder or its index is incomplete; project folder processing is blocked.",
+                ),
+            );
+            return;
+          }
+          confirm(result.path, result.token);
+        },
       );
     else confirm(item.path);
   }
@@ -1321,12 +1372,29 @@ export function Operations({
                       `${providerNames[r.group.provider]} ${r.group.ids.length} ${t("条", "items")}`,
                   )
                   .join(" · ")}
-                {t(
-                  " · 仅备份所选对话 ID，不含项目文件",
-                  " · Selected conversation IDs only (no project files)",
-                )}
+                {includeDescendants
+                  ? t(
+                      " · 自动包含关联子代理，不含项目文件",
+                      " · Includes related subagents (no project files)",
+                    )
+                  : t(
+                      " · 仅备份所选对话 ID，不含项目文件",
+                      " · Selected conversation IDs only (no project files)",
+                    )}
               </small>
             </div>
+            <label>
+              <Input
+                type="checkbox"
+                checked={includeDescendants}
+                disabled={running}
+                onChange={(e) => setIncludeDescendants(e.target.checked)}
+              />
+              {t(
+                "同时包含关联子代理（与删除范围一致，不附项目源码）",
+                "Include related subagents (matches deletion scope, without project files)",
+              )}
+            </label>
             <div className="multi-group-list">
               {multiBackupRows.map((row, idx) => (
                 <div
@@ -1457,16 +1525,35 @@ export function Operations({
                 </Button>
               </div>
 
+              {!files && (
+                <label>
+                  <Input
+                    type="checkbox"
+                    checked={includeDescendants}
+                    disabled={running}
+                    onChange={(e) => setIncludeDescendants(e.target.checked)}
+                  />
+                  {t(
+                    "同时包含关联子代理（与删除范围一致，不附项目源码）",
+                    "Include related subagents (matches deletion scope, without project files)",
+                  )}
+                </label>
+              )}
               <p>
                 {files
                   ? t(
                       "备份所选项目的全部对话（包含子代理）和项目文件。",
                       "Back up every conversation, including subagents, and files in the selected projects.",
                     )
-                  : t(
-                      "备份当前所选对话；勾选项目后额外备份该项目全部主对话。",
-                      "Back up selected conversations; checked projects add all their main conversations.",
-                    )}
+                  : includeDescendants
+                    ? t(
+                        "备份当前所选对话及其全部关联子代理（不附项目源码）；勾选项目后额外备份该项目全部主对话及子代理。",
+                        "Back up selected conversations and all descendant subagents (no project files); checked projects add all their main conversations and descendants.",
+                      )
+                    : t(
+                        "仅备份当前显式选择的对话 ID；勾选项目后额外备份该项目全部主对话。",
+                        "Back up explicitly selected conversation IDs only; checked projects add all their main conversations.",
+                      )}
               </p>
               <div className="backup-summary" role="status">
                 <strong>
@@ -1477,8 +1564,8 @@ export function Operations({
                 </strong>
                 <small>
                   {t(
-                    `对话数据 ${formatBytes(backupBytes)}${files ? " · 另包含所选项目文件" : ""}`,
-                    `${formatBytes(backupBytes)} of conversation data${files ? " · plus selected project files" : ""}`,
+                    `主对话 ${backupMainCount} 条 · 子代理 ${backupSubagentCount} 条 · 对话数据 ${formatBytes(backupBytes)}${files ? " · 另包含所选项目文件" : ""}`,
+                    `${backupMainCount} main · ${backupSubagentCount} subagents · ${formatBytes(backupBytes)} of conversation data${files ? " · plus selected project files" : ""}`,
                   )}
                 </small>
               </div>
@@ -1582,6 +1669,7 @@ export function Operations({
                     ids: files ? [] : active.ids,
                     projectIds: selectedProjects,
                     includeFiles: files,
+                    includeDescendants: files ? true : includeDescendants,
                     output,
                   })
                 }
@@ -1831,8 +1919,37 @@ export function Operations({
                       t(
                         `这些目录还有 ${plan.remaining} 条未选择的对话引用。`,
                         `${plan.remaining} unselected conversations still reference these folders.`,
-                      )}
+                      ) +
+                      (plan.externalRefs && plan.externalRefs.length > 0
+                        ? "\n" +
+                          t("其中其他来源引用：", "Referenced by other sources: ") +
+                          plan.externalRefs
+                            .map(
+                              (r) =>
+                                `${providerNames[r.provider as Provider] ?? r.provider} ${r.count} ${t("条", "items")}`,
+                            )
+                            .join(" · ")
+                        : "") +
+                      (plan.unknownProviders && plan.unknownProviders.length > 0
+                        ? "\n" +
+                          t(
+                            "未核实来源（索引不完整）：",
+                            "Unverified sources (incomplete index): ",
+                          ) +
+                          plan.unknownProviders
+                            .map((p) => providerNames[p as Provider] ?? p)
+                            .join(" · ")
+                        : "")}
                   </pre>
+                )}
+                {plan.projectBlocked && (
+                  <p className="error" role="alert">
+                    {plan.projectBlockReason ||
+                      t(
+                        "其他来源仍引用此目录或索引不完整，已阻止删除项目目录；如需仅删除对话，请将关联项目目录改为「保留」。",
+                        "Other sources still reference this folder or have incomplete indexes; set project folders to Keep to delete conversations only.",
+                      )}
+                  </p>
                 )}
                 <p>
                   {t(
@@ -1862,6 +1979,7 @@ export function Operations({
                   variant="danger"
                   disabled={
                     running ||
+                    Boolean(plan.projectBlocked) ||
                     (projectMode === "permanent" &&
                       (!deleteNames ||
                         projectConfirmation.trim().toLocaleLowerCase() !==

@@ -137,7 +137,7 @@ internal static class AntigravityProjectDeletion
         {
             throw new IOException(L("已处理会话。已完成的项目目录：", "Conversations were processed. Completed project folders: ") + string.Join(", ",done) + "\n" + ex.Message, ex);
         }
-        return new { message = L("已处理会话和项目目录：", "Processed conversations and project folders: ") + string.Join(", ", done) };
+        return new { message = L("已处理会话和项目目录：", "Processed conversations and project folders: ") + string.Join(", ", done), affectedIds = plan.sessions.Select(s => s.id).ToArray() };
     }
 
     static object ProcessTrashFolder(DesktopReadBridge.Request r)
