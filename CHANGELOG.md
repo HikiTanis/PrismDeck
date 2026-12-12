@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.0.0] - 2026-12-12（正式版 / Stable）
+
+- **PrismDeck 首个正式版**。六个来源的对话管理、实时测速、用量分析和本地检索进入稳定更新通道。新增 GPT-6.3 Astra 计费，修正 Codex 切换模型时的请求归属。用量查询复用 SQLite 连接和语句，实时监控忽略共享内存文件的变动。[升级和计费说明](docs/releases/v3.0.0.md)
+- **First stable PrismDeck release**. Conversation management, live speed, usage reports and local search for six clients are available on the stable channel. Added GPT-6.3 Astra pricing and per-response model attribution in Codex. History queries reuse SQLite connections and statements, and live monitoring ignores shared-memory file activity. [Upgrade and pricing notes](docs/releases/v3.0.0.md)
+
 ## [3.0.0-beta.3] - 2026-12-08（测试版 / Pre-release）
 
 ### 中文摘要

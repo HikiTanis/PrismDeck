@@ -1332,13 +1332,15 @@ pub fn parse_codex_session_detail(
                             last_total_in+=li;last_total_out+=lo;last_total_cache+=lc;last_total_reason+=lr;
                             let write = last_u["cache_write_input_tokens"].as_u64().unwrap_or(0);
                             last_total_cache_w += write;
-                            let ctx = PriceContext::at(v["timestamp"].as_str().map(parse_iso_ms))
-                                .with_provider(model_provider.as_deref());
-                            let est = model.as_deref().and_then(|m| estimate_api_cost_usd(m, li, lo, lc, write, ctx));
+                            let request_model = crate::codex_log::usage_model(pl).or(model.as_deref());
+                            let ctx = PriceContext::codex(
+                                v["timestamp"].as_str().map(parse_iso_ms), model_provider.as_deref(), pl,
+                            );
+                            let est = request_model.and_then(|m| estimate_api_cost_usd(m, li, lo, lc, write, ctx));
                             model_calls.push(ModelCallRecord {
                                 index: model_calls.len() + 1,
                                 timestamp: last_ts.clone(),
-                                model: model.clone(),
+                                model: request_model.map(str::to_owned),
                                 has_visible_reply: false,
                                 input_tokens: li,
                                 output_tokens: lo,
@@ -1413,7 +1415,8 @@ pub fn parse_codex_session_detail(
         updated_at: last_ts,
         updated_ms: last_ms,
         active_recently: now_ms().saturating_sub(last_ms) < 5 * 60 * 1000,
-        model: model.or_else(|| Some("codex".to_string())),
+        model: model_calls.last().and_then(|call| call.model.clone())
+            .or(model).or_else(|| Some("codex".to_string())),
         model_calls: model_calls.len(),
         visible_replies,
         input_tokens: last_total_in,

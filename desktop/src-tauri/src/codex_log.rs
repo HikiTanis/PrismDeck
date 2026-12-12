@@ -73,6 +73,11 @@ impl RolloutScope {
     }
 }
 
+/// A response can use a different model from the surrounding turn.
+pub fn usage_model(payload: &serde_json::Value) -> Option<&str> {
+    payload["model"].as_str().map(str::trim).filter(|id| !id.is_empty())
+}
+
 #[derive(Default)]
 pub struct Usage {
     previous: Option<serde_json::Value>,

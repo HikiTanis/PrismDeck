@@ -13,6 +13,7 @@ struct Rates {
     cached_input: Option<f64>,
     cache_write: Option<f64>,
     cache_write1h: Option<f64>,
+    cache_write12h: Option<f64>,
     output: f64,
 }
 
@@ -341,6 +342,7 @@ pub struct PriceContext<'a> {
     pub provider: Option<&'a str>,
     fast: bool,
     write_1h: u64,
+    retention_12h: bool,
 }
 
 impl<'a> PriceContext<'a> {
@@ -353,6 +355,17 @@ impl<'a> PriceContext<'a> {
     pub fn with_provider(mut self, provider: Option<&'a str>) -> Self {
         self.provider = provider;
         self
+    }
+    pub fn codex(at_ms: Option<i64>, provider: Option<&'a str>, payload: &Value) -> Self {
+        // Only the request record can confirm Fast mode. A session preference can
+        // differ from the tier actually used for an individual response.
+        Self {
+            at_ms,
+            provider,
+            fast: matches!(payload["service_tier"].as_str(), Some("fast" | "priority")),
+            retention_12h: payload["prompt_cache_retention"] == "12h",
+            ..Self::default()
+        }
     }
     pub fn claude(at_ms: Option<i64>, usage: &Value) -> Self {
         Self {
@@ -425,7 +438,11 @@ pub fn estimate_cost_and_cache_savings_usd(
     })?;
     let rate = schedule.rates(input)?;
     let write_1h = write.min(ctx.write_1h);
-    let write_rate = rate.cache_write.unwrap_or(rate.input);
+    let write_rate = if ctx.retention_12h {
+        rate.cache_write12h.or(rate.cache_write)
+    } else {
+        rate.cache_write
+    }.unwrap_or(rate.input);
     let read_rate = rate.cached_input.unwrap_or(rate.input);
     let fresh = input.saturating_sub(read).saturating_sub(write);
     let micro_usd = fresh as f64 * rate.input
@@ -514,6 +531,22 @@ mod tests {
             };
             assert_eq!(actual, row["expect"].as_str().unwrap(), "model {name}");
         }
+    }
+
+    #[test]
+    fn astra_63_prices_each_request_at_its_own_context_and_speed() {
+        let price = |model, input, meta: Value| {
+            estimate_cost_and_cache_savings_usd(
+                model, input, 100, 250_000, 10_000,
+                PriceContext::codex(None, Some("openai"), &meta),
+            )
+        };
+        let id = "gpt-6.3-astra";
+        assert_eq!(price(id, 272_000, Value::Null), Some((0.3, 1.9)));
+        assert_eq!(price(id, 272_001, Value::Null), Some((0.598016, 3.8)));
+        assert_eq!(price("openai/gpt-6.3-astra-fast", 272_001, Value::Null), Some((1.196032, 7.6)));
+        let fast = serde_json::json!({"service_tier":"priority","prompt_cache_retention":"12h"});
+        assert_eq!(price(id, 272_000, fast), Some((0.8, 3.8)));
     }
 
     #[test]

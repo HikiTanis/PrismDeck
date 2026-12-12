@@ -35,11 +35,10 @@ if ($PackagePath) {
         $name = [IO.Path]::GetFileName($file)
         if (!($hashes | Where-Object { $_ -ieq "$hash  $name" })) { throw "Checksum mismatch: $name" }
         $asset = @($updateManifest.assets | Where-Object name -eq $name)
-        $validUrls = @(
-            "https://github.com/HikiTanis/PrismDeck/releases/download/v$Version/$name",
-            "https://github.com/HikiTanis/ai-conversation-manager/releases/download/v$Version/$name"
-        )
-        if ($asset.Count -ne 1 -or $asset[0].digest -ine "sha256:$hash" -or $asset[0].size -ne (Get-Item -LiteralPath $file).Length -or !($validUrls -contains $asset[0].browser_download_url)) { throw "Update manifest mismatch: $name" }
+        # Older stable clients verify the original repository URL before following redirects.
+        $validUrls = @("https://github.com/HikiTanis/ai-conversation-manager/releases/download/v$Version/$name")
+        if ($isPrerelease) { $validUrls += "https://github.com/HikiTanis/PrismDeck/releases/download/v$Version/$name" }
+        if ($asset.Count -ne 1 -or $asset[0].digest -ine "sha256:$hash" -or $asset[0].size -ne (Get-Item -LiteralPath $file).Length -or !($validUrls -ccontains $asset[0].browser_download_url)) { throw "Update manifest mismatch: $name" }
     }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::OpenRead($package.FullName)

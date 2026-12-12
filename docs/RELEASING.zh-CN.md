@@ -62,7 +62,7 @@ Codex 删除集成测试还需要官方 Codex CLI。Windows CI 通过 `npm insta
 - `update.json`
 - `README.txt`
 
-> **命名与升级链兼容说明**：保留 `AI-Conversation-Manager-<version>-Windows-x64-*` 资产前缀、`conversation-manager-desktop.exe` 主程序名，以及 `desktop/scripts/package.ps1` 中兼容旧仓的 `update.json` 下载链接，可确保 `v2.1.0`–`v2.2.1` 旧版客户端与 `v3.0.0-beta.3+` 新版客户端（白名单同时允许 `HikiTanis/PrismDeck` 与 `HikiTanis/ai-conversation-manager`）都能平滑升级至未来 `v3.0.0` 正式版。
+> `v2.1.0` 至 `v2.2.1` 的更新器按原仓库的完整 URL 校验下载包。请在 `desktop/scripts/package.ps1` 中保留 `AI-Conversation-Manager-<version>-Windows-x64-*` 文件名、`conversation-manager-desktop.exe` 主程序名，以及 `update.json` 中的 `HikiTanis/ai-conversation-manager` 下载地址。发布后检查这些地址可重定向到本次发布的文件。从 `v3.0.0-beta.3` 起，更新器接受新旧两个仓库地址。
 
 可独立复核校验和：
 
@@ -100,8 +100,8 @@ git push origin "v$version"
 - 校验推送标签严格等于 `v$VERSION` 且通过 `Verify-Release.ps1`；
 - 从标签提交重新完整构建、测试与打包 Windows x64 资产；
 - 使用 `docs/releases/v<version>.md` 发布 Release：
-  - **预发布标签**（如 `v3.0.0-beta.3`）以 `--prerelease --latest=false` 发布，不影响稳定版 `v2.2.1` 用户；
-  - **正式版标签**（如 `v3.0.0`）以 `--prerelease=false --latest` 发布。
+  - **预发布标签**（如 `v3.0.0-beta.3`）以 `--prerelease --latest=false` 发布，稳定版通道继续指向最近的正式版。
+  - **正式版标签**（如 `v3.0.0`）以 `--latest` 发布。
 
 工作流完成后请在 GitHub 核对：
 - Workflow 运行全绿；

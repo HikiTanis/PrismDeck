@@ -6,20 +6,20 @@ By default, PrismDeck checks GitHub Releases on `HikiTanis/PrismDeck` in the bac
 
 When a newer stable release is found, PrismDeck displays its version and release notes and downloads only after you confirm **Update and Restart**. Updates cannot install while a backup, import, delete, or recovery is running, and new write operations are blocked while an update is being staged.
 
-## Stable vs Pre-release Channel Rules
+## Upgrading from 2.x or a 3.0 beta
 
-- **Stable-user protection**: Stable releases (`v2.1.0`–`v2.2.1` and future `v3.0.0+`) accept only stable tags (non-draft, non-prerelease, plain three-part numeric semver). Publishing beta pre-releases (such as `v3.0.0-beta.3`) **never** prompts or disrupts stable users.
-- **Beta-to-stable upgrade path**: Pre-release builds (`v3.0.0-beta.3`) compare semver cleanly against remote stable versions (`3.0.0-beta.3 > 2.2.1` and `3.0.0 > 3.0.0-beta.3`). While `v2.2.1` remains the latest stable release, beta builds report "Up to date"; once `v3.0.0` stable ships, beta builds detect and upgrade directly to `v3.0.0`.
-- **Repository rename & legacy upgrade compatibility**: The repository is now `HikiTanis/PrismDeck` (GitHub automatically redirects `HikiTanis/ai-conversation-manager`). To keep `v2.1.0`–`v2.2.1` installations smoothly upgradable to future `v3.0.0` stable releases:
-  - the desktop executable (`conversation-manager-desktop.exe`) and release asset naming (`AI-Conversation-Manager-<version>-Windows-x64-Setup.exe` / `-Portable.zip`) remain unchanged;
-  - `update.json` download URLs stay compatible with the legacy repository path (which GitHub redirects over HTTPS to `HikiTanis/PrismDeck`);
-  - the `v3.0.0-beta.3+` updater queries `HikiTanis/PrismDeck` first while allowlisting both `HikiTanis/PrismDeck` and `HikiTanis/ai-conversation-manager` for release tags and asset URLs.
+- On `v2.1.0` through `v2.2.1` and `v3.0.0-beta.x`, select **Check for updates** to find `v3.0.0`. Confirm to download and restart. Semantic version ordering places `3.0.0` above `3.0.0-beta.3`.
+- The updater accepts only published stable releases with three numeric version components. You can download pre-release builds separately from GitHub Releases.
+- Older updaters check the repository path and the filename. The following conventions keep these checks compatible with `v3.0.0`.
+  - The desktop executable is `conversation-manager-desktop.exe`. Windows assets use `AI-Conversation-Manager-<version>-Windows-x64-Setup.exe` or `-Portable.zip`.
+  - Download URLs in `update.json` use the original repository path, `HikiTanis/ai-conversation-manager`. GitHub redirects those URLs to `HikiTanis/PrismDeck`.
+  - From `v3.0.0-beta.3` onward, the updater queries `HikiTanis/PrismDeck` first and accepts both repository paths. If your older client cannot retrieve the manifest or reports invalid package metadata, download the matching package manually. [Stable v3.0.0](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.0)
 
 ## Installer Builds
 
-Detects `uninstall.exe` beside the app binary and downloads the matching Windows x64 installer. After verifying SHA-256 and exact file size, a standalone updater helper waits for the main process to exit, launches the NSIS installer with `/S /UPDATE /R /D=<current-dir>` to preserve the install path, and restarts PrismDeck. If installation fails, the cached installer path and error details are preserved for retry.
+When the updater finds `uninstall.exe` beside the app binary, it downloads the matching Windows x64 installer. After verifying the SHA-256 digest and exact byte size, a standalone helper waits for the main process to exit and passes the install location and restart request to NSIS using `/S /UPDATE /R /D=<current-dir>`. If installation fails, the error details include the cached installer path for retry.
 
-> Note: Running the `v3.0.0-beta.3` (`PrismDeck`) installer manually alongside an existing `v2.2.1` (`AI Conversation Manager`) installation installs into an independent `PrismDeck` directory so both can coexist for testing. Never write to the same AI data directory with both versions simultaneously.
+> Manual installation defaults to a `PrismDeck` folder. Windows may retain shortcuts for both `AI Conversation Manager` and `PrismDeck`. Check the version after updating. If an old shortcut still opens 2.x, use the PrismDeck Start menu entry or run the installer manually. Avoid writing to the same AI data directory from both versions at once.
 
 ## Portable Builds
 

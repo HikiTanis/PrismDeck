@@ -62,7 +62,7 @@ Confirm `release/v<version>/` contains:
 - `update.json`
 - `README.txt`
 
-> **Asset & URL compatibility note**: Keep the `AI-Conversation-Manager-<version>-Windows-x64-*` filename, `conversation-manager-desktop.exe` binary name, and legacy-compatible `update.json` download URL (`desktop/scripts/package.ps1`) so `v2.1.0`–`v2.2.1` clients can upgrade directly to future `v3.0.0` stable releases alongside `v3.0.0-beta.3+` clients (which allowlist both `HikiTanis/PrismDeck` and `HikiTanis/ai-conversation-manager`).
+> The `v2.1.0`–`v2.2.1` updaters require the `AI-Conversation-Manager-<version>-Windows-x64-*` filename, `conversation-manager-desktop.exe` binary name and exact `HikiTanis/ai-conversation-manager` download URLs in `update.json`. Keep these in `desktop/scripts/package.ps1` and verify that the legacy URLs redirect to the published assets. From `v3.0.0-beta.3` onward the updater accepts both the original and renamed repository paths.
 
 Verify checksums independently if desired:
 
@@ -100,8 +100,8 @@ git push origin "v$version"
 - verifies that the pushed tag exactly equals `v$VERSION` and passes `Verify-Release.ps1`;
 - rebuilds, retests, and packages all Windows x64 assets from the tagged commit;
 - publishes the release using `docs/releases/v<version>.md`:
-  - **Prerelease tags** (e.g. `v3.0.0-beta.3`) are published with `--prerelease --latest=false` so stable users on `v2.2.1` remain untouched.
-  - **Stable tags** (e.g. `v3.0.0`) are published with `--prerelease=false --latest`.
+  - **Prerelease tags** (e.g. `v3.0.0-beta.3`) use `--prerelease --latest=false` to keep the stable update channel on the latest stable tag.
+  - **Stable tags** (e.g. `v3.0.0`) use `--latest`.
 
 After the workflow completes, verify on GitHub:
 - the workflow run is green;

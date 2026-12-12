@@ -414,7 +414,7 @@ dependencies = [
 
 [[package]]
 name = "conversation-manager-desktop"
-version = "3.0.0-beta.3"
+version = "3.0.0"
 dependencies = [
  "chrono",
  "dirs 6.0.0",

@@ -1,6 +1,6 @@
 [package]
 name = "conversation-manager-desktop"
-version = "3.0.0-beta.3"
+version = "3.0.0"
 description = "PrismDeck (formerly AI Conversation Manager) - Live AI Agent Cockpit and Local Conversation Vault"
 authors = ["HikiTanis"]
 edition = "2021"

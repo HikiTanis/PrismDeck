@@ -32,7 +32,12 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
     & (Join-Path $PSScriptRoot 'prepare-engine.ps1')
     if (!$SkipTests) {
-        npm test
+        # Avoid contention between jsdom suites on hosted Windows runners.
+        if ($env:GITHUB_ACTIONS -eq 'true') {
+            npm test -- --maxWorkers=1 --testTimeout=15000
+        } else {
+            npm test
+        }
         if ($LASTEXITCODE -ne 0) { throw 'React tests failed' }
         npm run test:bridge
         if ($LASTEXITCODE -ne 0) { throw 'Compatibility bridge tests failed' }

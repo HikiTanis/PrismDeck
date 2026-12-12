@@ -510,7 +510,7 @@ fn collect_codex_events(p: &Path, out: &mut Vec<RawEvent>) -> bool {
             {
                 parent_id = Some(pid.to_string());
             }
-        } else if typ == "event_msg" {
+        } else if typ == "event_msg" && pl["type"] != "token_count" {
             match pl["type"].as_str().unwrap_or("") {
                 "task_started" | "user_message" => {
                     if !streaming {
@@ -520,47 +520,6 @@ fn collect_codex_events(p: &Path, out: &mut Vec<RawEvent>) -> bool {
                 "task_complete" | "turn_aborted" => {
                     prev_ts_ms = None;
                     streaming = false;
-                }
-                "token_count" => {
-                    if let Some(last_u) = codex_usage.event(&v, None) {
-                        let Some((date, timestamp_ms)) = event_time(ts_str) else {continue;};
-                        let in_tok = last_u.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
-                        let out_tok = last_u.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
-                        let cache_r = last_u.get("cached_input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
-                        let cache_w = last_u["cache_write_input_tokens"].as_u64().unwrap_or(0);
-                        let reason_tok = last_u.get("reasoning_output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
-                        let measured_duration_ms = match (prev_ts_ms, ts_ms) {
-                            (Some(a), Some(b)) if b >= a && b - a <= 900_000 && out_tok > 0 => Some((b - a).max(500) as u64),
-                            _ => None,
-                        };
-                        let tps = measured_duration_ms.map(|ms| ((out_tok as f64 * 1000.0 / ms as f64) * 10.0).round() / 10.0);
-                        prev_ts_ms = ts_ms;
-                        streaming = false;
-                        let effort = infer_effort(&model, explicit_effort.as_deref(), reason_tok > 0);
-                        let priced = estimate_cost_and_cache_savings_usd(&model, in_tok, out_tok, cache_r, cache_w, PriceContext::at(ts_ms).with_provider(model_provider.as_deref()));
-                        out.push(RawEvent {
-                            response_key: pl.pointer("/info/total_token_usage/total_tokens").and_then(Value::as_u64)
-                                .map(|n| format!("legacy:{sid}:{n}")),
-                            date,
-                            timestamp_ms,
-                            provider: "codex".into(),
-                            session_id: sid.clone(),
-                            parent_id: parent_id.clone(),
-                            model: model.clone(),
-                            effort,
-                            input_tokens: in_tok,
-                            output_tokens: out_tok,
-                            cache_read_tokens: cache_r,
-                            cache_write_tokens: cache_w,
-                            api_usd: priced.map(|(c, _)| c),
-                            cache_saved_usd: priced.map(|(_, s)| s),
-                            tok_per_sec: tps,
-                            measured_duration_ms,
-                        });
-                    } else if streaming {
-                        prev_ts_ms = ts_ms;
-                        streaming = false;
-                    }
                 }
                 _ => {}
             }
@@ -608,8 +567,12 @@ fn collect_codex_events(p: &Path, out: &mut Vec<RawEvent>) -> bool {
                 .map(|ms| ((out_tok as f64 * 1000.0 / ms as f64) * 10.0).round() / 10.0);
             prev_ts_ms = ts_ms;
             streaming = false;
-            let effort = infer_effort(&model, explicit_effort.as_deref(), reason_tok > 0);
-            let priced = estimate_cost_and_cache_savings_usd(&model, in_tok, out_tok, cache_r, cache_w, PriceContext::at(ts_ms).with_provider(model_provider.as_deref()));
+            let request_model = crate::codex_log::usage_model(pl).unwrap_or(&model);
+            let effort = infer_effort(request_model, explicit_effort.as_deref(), reason_tok > 0);
+            let priced = estimate_cost_and_cache_savings_usd(
+                request_model, in_tok, out_tok, cache_r, cache_w,
+                PriceContext::codex(ts_ms, model_provider.as_deref(), pl),
+            );
             out.push(RawEvent {
                 response_key: if typ == "token_usage_record" {
                     Some(pl["response_id"].as_str().map(str::to_owned).unwrap_or_else(||
@@ -623,7 +586,7 @@ fn collect_codex_events(p: &Path, out: &mut Vec<RawEvent>) -> bool {
                 provider: "codex".into(),
                 session_id: sid.clone(),
                 parent_id: parent_id.clone(),
-                model: model.clone(),
+                model: request_model.to_owned(),
                 effort,
                 input_tokens: in_tok,
                 output_tokens: out_tok,
@@ -634,6 +597,10 @@ fn collect_codex_events(p: &Path, out: &mut Vec<RawEvent>) -> bool {
                 tok_per_sec: tps,
                 measured_duration_ms,
             });
+        } else if typ == "event_msg" && streaming {
+            // A mirrored token_count still ends the previous streaming interval.
+            prev_ts_ms = ts_ms;
+            streaming = false;
         }
     }
 }
@@ -951,8 +918,10 @@ fn stamp_key(stamp: SourceStamp) -> Option<String> {
 }
 
 fn read_cached(db: &rusqlite::Connection, provider: &str, path: &Path, stamp: SourceStamp) -> Option<Vec<RawEvent>> {
-    let blob: Vec<u8> = db.query_row(
+    let mut lookup = db.prepare_cached(
         "SELECT events FROM history_v1 WHERE provider=?1 AND path=?2 AND stamp=?3",
+    ).ok()?;
+    let blob: Vec<u8> = lookup.query_row(
         rusqlite::params![provider, path.to_str()?, stamp_key(stamp)?], |r| r.get(0)
     ).ok()?;
     let mut events: Vec<RawEvent> = serde_json::from_slice(&blob).ok()?;
@@ -992,6 +961,9 @@ fn historical_sources(
 ) -> HistorySources {
     let mut sources = Vec::new();
     let mut ag_ids = HashSet::new();
+    // Share one connection across the selected providers, including its prepared
+    // statements. Keep write transactions short and outside the log scan.
+    let mut disk = cache.disk_path.as_deref().and_then(open_usage_cache);
     for provider in [
         "antigravity",
         "dsh",
@@ -1014,7 +986,6 @@ fn historical_sources(
                 continue;
             }
         }
-        let mut disk = cache.disk_path.as_deref().and_then(open_usage_cache);
         let files = cache.providers.entry(provider).or_default();
         let mut previous = std::mem::take(files);
         let mut missing = Vec::new();
@@ -1049,23 +1020,28 @@ fn historical_sources(
         });
         if !parsed.is_empty() {
             let tx = disk.as_mut().and_then(|db| db.transaction().ok());
+            let mut insert = tx.as_ref().and_then(|tx| {
+                tx.prepare_cached("INSERT OR REPLACE INTO history_v1 VALUES(?1,?2,?3,?4)").ok()
+            });
             for (path,stamp,stable,events) in parsed {
                 if !stable {
                     transient.insert(path, Arc::new(events));
                     continue;
                 }
-                if let (Some(tx),Some(name),Some(key),Ok(blob)) = (&tx,path.to_str(),stamp_key(stamp),serde_json::to_vec(&events)) {
-                    let _ = tx.execute("INSERT OR REPLACE INTO history_v1 VALUES(?1,?2,?3,?4)",
-                        rusqlite::params![provider,name,key,blob]);
+                if let (Some(stmt), Some(name)) = (insert.as_mut(), path.to_str()) {
+                    if let (Some(key), Ok(blob)) = (stamp_key(stamp), serde_json::to_vec(&events)) {
+                        let _ = stmt.execute(rusqlite::params![provider, name, key, blob]);
+                    }
                 }
                 files.insert(path.clone(), CachedHistoryFile {stamp,events:Arc::new(events)});
             }
+            drop(insert);
             if let Some(tx) = tx { let _ = tx.commit(); }
         }
         if let Some(db) = disk.as_mut() {
             let live_paths: HashSet<&str> = paths.iter().filter_map(|p| p.to_str()).collect();
             let stale: Vec<String> = db
-                .prepare("SELECT path FROM history_v1 WHERE provider = ?1")
+                .prepare_cached("SELECT path FROM history_v1 WHERE provider = ?1")
                 .ok()
                 .and_then(|mut stmt| {
                     stmt.query_map([provider], |r| r.get::<_, String>(0))
@@ -1598,6 +1574,36 @@ pub fn build_usage_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_request_model_and_cost_match_history_and_session_detail() {
+        let path = std::env::temp_dir().join(format!(
+            "prism-astra-{}-{}.jsonl", std::process::id(), crate::telemetry::now_ms()
+        ));
+        let stamp = Utc::now().to_rfc3339();
+        let rows = [
+            serde_json::json!({"timestamp":stamp,"type":"turn_context","payload":{"model":"gpt-6.2-sol"}}),
+            serde_json::json!({"timestamp":stamp,"type":"token_usage_record","payload":{
+                "model":"gpt-6.3-astra","response_id":"a","usage":{"input_tokens":1000,"cached_input_tokens":500,"output_tokens":100}}}),
+            serde_json::json!({"timestamp":stamp,"type":"token_usage_record","payload":{
+                "response_id":"b","usage":{"input_tokens":1000}}}),
+            serde_json::json!({"timestamp":stamp,"type":"token_usage_record","payload":{
+                "model":"gpt-6.3-astra","response_id":"c","service_tier":"priority","usage":{"output_tokens":100}}}),
+        ];
+        fs::write(&path, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        let mut events = Vec::new();
+        assert!(collect_codex_events(&path, &mut events));
+        let (detail, _) = crate::telemetry::parse_codex_session_detail(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(detail.summary.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(events.len(), 3);
+        assert_eq!(detail.model_calls.len(), 3);
+        for ((event, call), expected) in events.iter().zip(&detail.model_calls).zip([0.0082, 0.002, 0.008]) {
+            assert_eq!(event.api_usd, Some(expected));
+            assert_eq!(call.api_estimated_usd, event.api_usd);
+            assert_eq!(call.model.as_deref(), Some(event.model.as_str()));
+        }
+    }
 
     #[test]
     fn codex_history_deduplicates_rollouts_across_restarts() {

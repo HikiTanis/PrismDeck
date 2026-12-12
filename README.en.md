@@ -1,17 +1,17 @@
 # PrismDeck (formerly AI Conversation Manager)
 
-> **Public Beta `v3.0.0-beta.3` (Pre-release)**: **AI Conversation Manager** has evolved into **PrismDeck** — a local-first **Liquid Glass AI Agent Cockpit, Verifiable Usage & Cost Workbench, and Unified 6-Harness Conversation Vault** for Windows.
+> **PrismDeck `v3.0.0` for Windows** tracks live output speed, estimates API-equivalent costs and organizes local conversations by project across six AI coding tools.
 
 PrismDeck brings together **Codex, Google Antigravity, DeepSeek Harness (DSH), OpenCode, Claude Code, and Gemini CLI** in one local desktop workspace: real-time output speed, token & cost analytics, zero-credential quota tracking, full-text search, and safe backup/restore/trash workflows. Everything stays on your machine — PrismDeck **never reads browser cookies, OAuth tokens, or API keys**, and offers one-click **Air-Gap Offline Mode**.
 
-[简体中文](README.md) · **Beta `v3.0.0-beta.3`** · [Download Beta](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.0-beta.3) · [v3.0.0-beta.3 Release Notes](docs/releases/v3.0.0-beta.3.md) · [Stable v2.2.1](https://github.com/HikiTanis/PrismDeck/releases/tag/v2.2.1)
+[简体中文](README.md) · [Download stable for Windows x64](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.0) · [v3.0.0 release notes](docs/releases/v3.0.0.md) · [Upgrade instructions](docs/UPDATES.en.md)
 
 ---
 
 ## Highlights
 
 - **6-Harness Live Speed & Liquid Glass Surfaces**: Watches all six local harness stores (plus optional OpenCode loopback SSE at `127.0.0.1:4096` with concurrent-session merge) for responsive live output speed (`tok/s`), active agent inspection, and reasoning-effort readouts. Includes a redesigned **Floating Orb HUD**, a pinnable **Tray Popover** (mutually exclusive with the Orb so they never overlap, with smooth native dragging), and a **Windows Taskbar widget** docked beside the clock.
-- **Verifiable Usage & Cost Analytics**: Ships bundled offline price catalogs (Agent Speed + CC Switch + `models.dev`) plus **custom user reference prices** (`model-prices.sqlite`). Every figure preserves explicit **Measured / Estimated (`≈`) / Unavailable (`—`)** provenance, discloses unpriced request coverage in both the UI and CSV exports, and strictly separates API-equivalent cost estimates from subscription quotas (Codex local `5h / 7d` windows and optional Claude Code statusline JSON).
+- **Usage and cost estimates** now include **GPT-6.3 Astra**, with a pricing tier selected for each request based on total input including cache. PrismDeck calculates API-equivalent costs from fresh input, cache reads, cache writes and output tokens recorded locally. You can override bundled reference prices from Agent Speed, CC Switch and `models.dev`. The UI and CSV exports flag unpriced requests. Costs appear as estimates (`≈`) or lower bounds (`≥`) when some requests lack a price. Subscription usage comes from local Codex `5h / 7d` windows or optional Claude Code statusline JSON. Check your provider’s invoice for actual charges. [Bundled rates and sources](desktop/src-tauri/pricing/prices.json)
 - **Unified 6-Harness Vault with Full Read/Write Management**: Groups scattered conversations across tools by normalized workspace path (or switches to Timeline view with saved preference, showing trailing path segments for same-named directories). Supports cross-source selection retained across filters, per-source packaged backups, optional descendant-inclusive (`includeDescendants`) tree exports, per-source delete previews, and failed-group-only retry.
 - **Cross-Provider Shared Project-Folder Protection**: Before deleting a project directory from Codex, Antigravity, or DSH, the Rust host inspects all other 5 configured harnesses (including Antigravity multi-root workspaces and Windows OS directory identity / Unicode case-folding while honoring NTFS case-sensitive directories) and blocks deletion if any external conversation references that folder or an ancestor/descendant, or if any index is incomplete.
 - **Local SQLite FTS5 Search Across All 6 Harnesses**: Opt-in local full-text search (`Ctrl+K`) indexing up to 2,000,000 characters per message, paired with a virtualized Markdown reader (full Claude Code `tool_result` rendering, collapsible thinking/tool cards, and Markdown copy).
@@ -19,7 +19,7 @@ PrismDeck brings together **Codex, Google Antigravity, DeepSeek Harness (DSH), O
 
 ---
 
-## 6-Harness Support Matrix (`v3.0.0-beta.3`)
+## 6-Harness Support Matrix (`v3.0.0`)
 
 | Harness | Live Speed | Usage History & FTS5 | Chat Backup / Original-ID Import | Full Project + Files Backup | Trash / Restore / Purge | Archive & Key Capabilities |
 | --- | :---: | :---: | :---: | :---: | :---: | --- |
@@ -36,17 +36,17 @@ PrismDeck brings together **Codex, Google Antigravity, DeepSeek Harness (DSH), O
 
 ## Download & Install (Windows x64)
 
-Download from [v3.0.0-beta.3 Pre-release](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.0-beta.3) (or [v2.2.1 Stable](https://github.com/HikiTanis/PrismDeck/releases/tag/v2.2.1)):
+Choose the Windows x64 installer or portable ZIP. On `v2.1.0` through `v2.2.1` and `v3.0.0-beta.x`, use **Check for updates** and confirm the download and restart. [Stable release](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.0) · [Upgrade instructions](docs/UPDATES.en.md)
 
 | Asset | Description |
 | --- | --- |
-| `AI-Conversation-Manager-3.0.0-beta.3-Windows-x64-Setup.exe` | Per-user bilingual NSIS installer (installs independently as **PrismDeck** without overwriting stable `AI Conversation Manager`) |
-| `AI-Conversation-Manager-3.0.0-beta.3-Windows-x64-Portable.zip` | Portable build — extract the entire folder and run `Start.cmd` or `conversation-manager-desktop.exe` (keep `engine/` alongside it) |
+| `AI-Conversation-Manager-3.0.0-Windows-x64-Setup.exe` | Per-user NSIS installer with Chinese and English setup screens. The app appears as **PrismDeck**. |
+| `AI-Conversation-Manager-3.0.0-Windows-x64-Portable.zip` | Portable build — extract the entire folder and run `Start.cmd` or `conversation-manager-desktop.exe` (keep `engine/` alongside it) |
 | `SHA256SUMS.txt` | Official SHA-256 checksums |
-| `update.json` | Verified updater manifest (`prerelease: true`; never interrupts stable `v2.x` users) |
+| `update.json` | Stable update manifest with download URLs, byte sizes and SHA-256 digests for both packages |
 
 > **Why do release filenames keep the `AI-Conversation-Manager-...` prefix?**
-> The repository was renamed to `HikiTanis/PrismDeck` (GitHub automatically redirects `HikiTanis/ai-conversation-manager`). Keeping the legacy asset prefix and `conversation-manager-desktop.exe` binary name preserves the seamless in-app upgrade chain for `v2.1.0`–`v2.2.1` installations when `v3.0.0` stable ships; the updated `v3.0.0-beta.3` updater validates both repository slugs.
+> Older updaters check the asset name and repository path. PrismDeck keeps the existing filename prefix, the `conversation-manager-desktop.exe` executable and the original repository URLs in `update.json`. GitHub redirects those URLs to `HikiTanis/PrismDeck`. If an old shortcut still opens 2.x, launch PrismDeck from the Start menu or run the installer above.
 
 ### Requirements & Verification
 
@@ -55,7 +55,7 @@ Download from [v3.0.0-beta.3 Pre-release](https://github.com/HikiTanis/PrismDeck
 - **Checksum verification**: Windows executables are currently **not Authenticode-signed**, so Windows SmartScreen may warn on first launch. Verify downloads against `SHA256SUMS.txt` before running:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.0-beta.3-Windows-x64-Portable.zip
+Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.0-Windows-x64-Portable.zip
 ```
 
 ---
@@ -83,18 +83,18 @@ Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.0-beta.3-Windows-x6
 | In-App Updater & Verification | [docs/UPDATES.en.md](docs/UPDATES.en.md) | [docs/UPDATES.md](docs/UPDATES.md) |
 | Desktop Development & Tests | [desktop/README.en.md](desktop/README.en.md) | [desktop/README.md](desktop/README.md) |
 | Maintainer Release Checklist | [docs/RELEASING.md](docs/RELEASING.md) | [docs/RELEASING.zh-CN.md](docs/RELEASING.zh-CN.md) |
-| Changelog & Release Notes | [CHANGELOG.md](CHANGELOG.md) · [v3.0.0-beta.3](docs/releases/v3.0.0-beta.3.md) | [CHANGELOG.md](CHANGELOG.md) · [v3.0.0-beta.3](docs/releases/v3.0.0-beta.3.md) |
+| Changelog & Release Notes | [CHANGELOG.md](CHANGELOG.md) · [v3.0.0](docs/releases/v3.0.0.md) | [CHANGELOG.md](CHANGELOG.md) · [v3.0.0](docs/releases/v3.0.0.md) |
 | Security, Support & Contributing | [.github/SECURITY.md](.github/SECURITY.md) · [.github/SUPPORT.md](.github/SUPPORT.md) · [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) | [LICENSE](LICENSE) · [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
 
 ---
 
 ## Building from Source
 
-Requires Windows x64, Node.js 24 (x64 with Zstd), .NET SDK 8, Rust stable MSVC, and Microsoft C++ Build Tools.
+Building and testing the packages requires Windows x64, Node.js 24 (x64 with Zstd), .NET SDK 8, Rust stable MSVC, Microsoft C++ Build Tools and the official Codex CLI for the deletion integration test.
 
 ```powershell
 # Build, run full test suites, package Setup.exe + Portable.zip, and verify checksums & contents
 .\scripts\package.ps1 -SkipUiTests
 ```
 
-Verified release artifacts are written to `release/v3.0.0-beta.3/`. See [desktop/README.en.md](desktop/README.en.md) for daily development and targeted test commands.
+Verified release artifacts are written to `release/v3.0.0/`. See [desktop/README.en.md](desktop/README.en.md) for daily development and targeted test commands.

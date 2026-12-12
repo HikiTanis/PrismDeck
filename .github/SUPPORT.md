@@ -2,7 +2,7 @@
 
 PrismDeck (formerly AI Conversation Manager) distributes official builds for **64-bit Windows 10/11** with `.NET Framework 4.8` and `Microsoft Edge WebView2 Runtime`. Node.js (with Zstandard support) is bundled under `engine/runtime/`.
 
-## Supported Harnesses (`v3.0.0-beta.3`)
+## Supported Harnesses (`v3.0.0`)
 
 - **Codex**: built-in native C# engine handles reading, `.jsonl.zst` decoding/merges, backup (`.codexchat`/`.codexproject`), 3-level descendant trees, and import (including legacy `.codexpack`/`.codexbundle`). Official deletion and supported legacy-sidebar repair require **Codex CLI 0.148.0+** (or compatible desktop/VS Code bundled runtime).
 - **Google Antigravity**: Windows Desktop 2.37.0 SQLite storage (`.agchat`/`.agproject`, Windows 8.3 short paths, multi-root workspace guard, local measured speed + step model attribution). Exit Antigravity before backup, import, archive, deletion, or recovery. Imports preserve original conversation ID and project ownership.
@@ -13,7 +13,7 @@ PrismDeck (formerly AI Conversation Manager) distributes official builds for **6
 
 ## Before Opening an Issue
 
-1. Confirm whether you are running the latest beta (`v3.0.0-beta.3`) or latest stable release (`v2.2.1`).
+1. Confirm the issue on the [latest stable release](https://github.com/HikiTanis/PrismDeck/releases/latest) and include your exact version.
 2. For an import issue, run read-only **Inspect first** before attempting writes. For deletion, archive, or recovery issues, ensure the corresponding client is completely exited first.
 3. Record the app version, Windows version, relevant harness/client version, backup extension (if applicable), and the exact redacted error text.
 4. Reproduce with synthetic data whenever possible.

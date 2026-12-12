@@ -12,7 +12,7 @@ Packages cannot be cross-imported between different providers; renaming a file e
 
 ---
 
-## Formats & Trash at a Glance (`v3.0.0-beta.3`)
+## Formats & Trash at a Glance (`v3.0.0`)
 
 | Provider | Chat-only package | Full project + files package | Legacy import-only | App trash storage |
 | --- | --- | --- | --- | --- |

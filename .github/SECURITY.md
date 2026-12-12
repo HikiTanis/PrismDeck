@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| Latest stable release (`v2.2.x`) | Yes |
-| Active v3.0 public beta (`v3.0.0-beta.x`, currently `v3.0.0-beta.3`) | Yes (security fixes land in the next beta/stable) |
+| Latest stable release (`v3.0.0`) | Yes |
+| Active public betas | Yes, with fixes in the next beta or stable release |
 | Older releases | Upgrade first |
 
 Local storage formats of Codex, Antigravity, DSH, OpenCode, Claude Code, and Gemini CLI can change independently of this project. Reproduce a problem on the latest release or active beta before reporting it.

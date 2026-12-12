@@ -6,20 +6,20 @@
 
 发现新版后显示版本与发布说明；用户确认“立即更新并重启”后才开始下载并展示进度。正在执行备份、导入、删除或恢复时不能安装更新；更新安装期间禁止新的会话写入操作。
 
-## 稳定版与测试版（Pre-release）通道规则
+## 从 2.x 或 3.0 测试版升级
 
-- **稳定版保护**：所有稳定版（含 `v2.1.0`–`v2.2.1` 及未来 `v3.0.0`）的内置更新器仅接受正式版（非 draft、非 prerelease、纯数字三段语义版本号）。因此发布测试版（如 `v3.0.0-beta.3`）**不会**自动推送或打断现有稳定版用户。
-- **测试版升级路径**：`v3.0.0-beta.3` 等语义化预发布版本支持在更新检查时正确与远程正式版比对（`3.0.0-beta.3 > 2.2.1` 且 `3.0.0 > 3.0.0-beta.3`）。当前最新正式版仍为 `v2.2.1` 时，测试版会正常显示“当前已是最新版本”；待 `v3.0.0` 正式版发布后，测试版可直接通过软件内更新平滑升级至 `v3.0.0` 正式版。
-- **仓库更名与旧版升级链兼容**：仓库已更名为 `HikiTanis/PrismDeck`（GitHub 自动将旧地址 `HikiTanis/ai-conversation-manager` 重定向至此）。为了保证 `v2.1.0`–`v2.2.1` 旧版内置更新器能够无障碍升级到未来的 `v3.0.0` 正式版：
-  - 主程序文件名（`conversation-manager-desktop.exe`）与发布包文件名前缀（`AI-Conversation-Manager-<version>-Windows-x64-Setup.exe` / `-Portable.zip`）保持不变；
-  - `update.json` 中的下载链接保留兼容旧仓库路径（GitHub 自动 301 重定向至 `HikiTanis/PrismDeck`）；
-  - 新版更新器（`v3.0.0-beta.3+`）将 `HikiTanis/PrismDeck` 作为主仓库，并将 `HikiTanis/PrismDeck` 与 `HikiTanis/ai-conversation-manager` 共同纳入来源与跳转白名单。
+- `v2.1.0` 至 `v2.2.1` 和 `v3.0.0-beta.x` 均可通过「检查更新」查找 `v3.0.0`，下载和重启需要用户确认。版本比较采用语义化版本规则，`3.0.0` 高于 `3.0.0-beta.3`。
+- 更新器只接收 GitHub 已公开的正式版，版本号由三段数字组成。预发布版本可从 GitHub Releases 单独下载。
+- 旧版更新器按仓库路径和文件名核对下载地址。为此，`v3.0.0` 沿用以下命名和来源规则。
+  - 主程序名为 `conversation-manager-desktop.exe`，发布包名称为 `AI-Conversation-Manager-<version>-Windows-x64-Setup.exe` 或 `-Portable.zip`。
+  - `update.json` 中的下载链接使用原仓库 `HikiTanis/ai-conversation-manager`，GitHub 自动重定向到 `HikiTanis/PrismDeck`。
+  - 从 `v3.0.0-beta.3` 起，更新器优先查询 `HikiTanis/PrismDeck`，可校验新旧两个仓库地址。若旧客户端无法读取清单或提示更新包信息无效，请手动下载对应版本。[v3.0.0 正式版](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.0)
 
 ## 安装版
 
-识别程序目录中的 `uninstall.exe`，下载同版本 Windows x64 安装包。核对 SHA-256 与文件大小后，独立助手等待主进程退出，以 `/S /UPDATE /R /D=<当前目录>` 调用 NSIS 安装器，保留原安装路径并在完成后重启。安装失败时保留缓存安装包路径与错误详情，供用户重试。
+程序目录中有 `uninstall.exe` 时，更新器下载匹配的 Windows x64 安装包。独立助手核对 SHA-256 与文件大小，等待主程序退出，再通过 `/S /UPDATE /R /D=<当前目录>` 将安装路径和重启请求传给 NSIS。安装失败时可从错误详情中找到缓存安装包并重试。
 
-> 注：从 `v2.2.1`（`AI Conversation Manager`）手动运行 `v3.0.0-beta.3`（`PrismDeck`）安装包时，默认安装目录为独立的 `PrismDeck`，可与旧稳定版并存验证；请勿同时用两个版本写入同一数据目录。
+> 手动安装默认使用 `PrismDeck` 目录。Windows 中可能同时存在 `AI Conversation Manager` 和 `PrismDeck` 的快捷方式。升级后请核对版本，若旧快捷方式仍打开 2.x，请从开始菜单启动 PrismDeck 或手动运行安装包。请避免两个版本同时写入同一数据目录。
 
 ## 便携版
 

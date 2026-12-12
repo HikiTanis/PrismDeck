@@ -943,7 +943,7 @@ fn monitor(
                 event.kind,
                 notify::EventKind::Create(_) | notify::EventKind::Modify(_)
             ) {
-                for path in event.paths {
+                for path in event.paths.into_iter().filter_map(live_change_path) {
                     if tx.try_send(path).is_err() {
                         reset.store(true, Ordering::Relaxed);
                     }
@@ -1010,7 +1010,7 @@ fn monitor(
 
         // Process any queued FS notifications immediately.
         for path in rx.try_iter().take(2048) {
-            if path.starts_with(&opencode_home) {
+            if path == db {
                 opencode_dirty = true;
             }
             ingest_watch_path(&watch_roots, &mut files, path);
@@ -1112,11 +1112,21 @@ fn monitor(
             Duration::from_millis(1000)
         };
         if let Ok(first) = rx.recv_timeout(wait) {
-            if first.starts_with(&opencode_home) {
+            if first == db {
                 opencode_dirty = true;
             }
             ingest_watch_path(&watch_roots, &mut files, first);
         }
+    }
+}
+
+// SQLite readers can update the shared-memory index themselves. Only the
+// database and its WAL contain new rows. Filter before waking the monitor.
+fn live_change_path(path: PathBuf) -> Option<PathBuf> {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("db-shm") => None,
+        Some("db-wal") => Some(path.with_extension("db")),
+        _ => Some(path),
     }
 }
 
@@ -1125,18 +1135,9 @@ fn ingest_watch_path(
     files: &mut HashMap<(&'static str, PathBuf), Cursor>,
     path: PathBuf,
 ) {
-    // Map Antigravity WAL / SHM writes back to their .db path.
-    let mapped = if path
-        .extension()
-        .is_some_and(|e| e == "db-wal" || e == "db-shm")
-    {
-        path.with_extension("db")
-    } else {
-        path
-    };
     for (source, _, root) in watch_roots {
-        if mapped.starts_with(root) && accepts_path(source, &mapped) {
-            let cursor = files.entry((*source, mapped.clone())).or_default();
+        if path.starts_with(root) && accepts_path(source, &path) {
+            let cursor = files.entry((*source, path.clone())).or_default();
             cursor.dirty = true;
         }
     }
@@ -1285,6 +1286,20 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::io::Write;
+
+    #[test]
+    fn sqlite_live_notifications_skip_reader_activity_but_keep_wal_commits() {
+        for db in [
+            PathBuf::from("opencode/opencode.db"),
+            PathBuf::from("conversations/00000000-0000-0000-0000-000000000001.db"),
+        ] {
+            assert_eq!(live_change_path(db.with_extension("db-shm")), None);
+            assert_eq!(live_change_path(db.with_extension("db-wal")), Some(db.clone()));
+            assert_eq!(live_change_path(db.clone()), Some(db));
+        }
+        let log = PathBuf::from("sessions/rollout.jsonl");
+        assert_eq!(live_change_path(log.clone()), Some(log));
+    }
 
     #[test]
     fn codex_multistep_and_window_estimates_smoothly() {
