@@ -1,12 +1,14 @@
 # PrismDeck (formerly AI Conversation Manager)
 
-> **PrismDeck `v3.0.0` for Windows** tracks live output speed, estimates API-equivalent costs and organizes local conversations by project across six AI coding tools.
+> **PrismDeck `v3.0.1` for Windows** tracks live output speed, estimates API-equivalent costs and organizes local conversations by project across six AI coding tools.
 
 PrismDeck brings together **Codex, Google Antigravity, DeepSeek Harness (DSH), OpenCode, Claude Code, and Gemini CLI** in one local desktop workspace: real-time output speed, token & cost analytics, zero-credential quota tracking, full-text search, and safe backup/restore/trash workflows. Everything stays on your machine — PrismDeck **never reads browser cookies, OAuth tokens, or API keys**, and offers one-click **Air-Gap Offline Mode**.
 
-[简体中文](README.md) · [Download stable for Windows x64](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.0) · [v3.0.0 release notes](docs/releases/v3.0.0.md) · [Upgrade instructions](docs/UPDATES.en.md)
+[简体中文](README.md) · [Download stable for Windows x64](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.1) · [v3.0.1 release notes](docs/releases/v3.0.1.md) · [Upgrade instructions](docs/UPDATES.en.md)
 
 ---
+
+**New in 3.0.1**  Refresh one source at a time and load long conversations in pages. Codex lists warm a local index. Batch deletion shares one app server, independently verifies files and descendants, then rechecks affected sources in the background.
 
 ## Highlights
 
@@ -19,7 +21,7 @@ PrismDeck brings together **Codex, Google Antigravity, DeepSeek Harness (DSH), O
 
 ---
 
-## 6-Harness Support Matrix (`v3.0.0`)
+## 6-Harness Support Matrix (`v3.0.1`)
 
 | Harness | Live Speed | Usage History & FTS5 | Chat Backup / Original-ID Import | Full Project + Files Backup | Trash / Restore / Purge | Archive & Key Capabilities |
 | --- | :---: | :---: | :---: | :---: | :---: | --- |
@@ -36,12 +38,12 @@ PrismDeck brings together **Codex, Google Antigravity, DeepSeek Harness (DSH), O
 
 ## Download & Install (Windows x64)
 
-Choose the Windows x64 installer or portable ZIP. On `v2.1.0` through `v2.2.1` and `v3.0.0-beta.x`, use **Check for updates** and confirm the download and restart. [Stable release](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.0) · [Upgrade instructions](docs/UPDATES.en.md)
+Choose the Windows x64 installer or portable ZIP. On `v2.1.0` through `v2.2.1`, `v3.0.0-beta.x`, and `v3.0.0`, use **Check for updates** and confirm the download and restart. [Stable release](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.1) · [Upgrade instructions](docs/UPDATES.en.md)
 
 | Asset | Description |
 | --- | --- |
-| `AI-Conversation-Manager-3.0.0-Windows-x64-Setup.exe` | Per-user NSIS installer with Chinese and English setup screens. The app appears as **PrismDeck**. |
-| `AI-Conversation-Manager-3.0.0-Windows-x64-Portable.zip` | Portable build — extract the entire folder and run `Start.cmd` or `conversation-manager-desktop.exe` (keep `engine/` alongside it) |
+| `AI-Conversation-Manager-3.0.1-Windows-x64-Setup.exe` | Per-user NSIS installer with Chinese and English setup screens. The app appears as **PrismDeck**. |
+| `AI-Conversation-Manager-3.0.1-Windows-x64-Portable.zip` | Portable build — extract the entire folder and run `Start.cmd` or `conversation-manager-desktop.exe` (keep `engine/` alongside it) |
 | `SHA256SUMS.txt` | Official SHA-256 checksums |
 | `update.json` | Stable update manifest with download URLs, byte sizes and SHA-256 digests for both packages |
 
@@ -55,7 +57,7 @@ Choose the Windows x64 installer or portable ZIP. On `v2.1.0` through `v2.2.1` a
 - **Checksum verification**: Windows executables are currently **not Authenticode-signed**, so Windows SmartScreen may warn on first launch. Verify downloads against `SHA256SUMS.txt` before running:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.0-Windows-x64-Portable.zip
+Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.1-Windows-x64-Portable.zip
 ```
 
 ---
@@ -83,7 +85,7 @@ Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.0-Windows-x64-Porta
 | In-App Updater & Verification | [docs/UPDATES.en.md](docs/UPDATES.en.md) | [docs/UPDATES.md](docs/UPDATES.md) |
 | Desktop Development & Tests | [desktop/README.en.md](desktop/README.en.md) | [desktop/README.md](desktop/README.md) |
 | Maintainer Release Checklist | [docs/RELEASING.md](docs/RELEASING.md) | [docs/RELEASING.zh-CN.md](docs/RELEASING.zh-CN.md) |
-| Changelog & Release Notes | [CHANGELOG.md](CHANGELOG.md) · [v3.0.0](docs/releases/v3.0.0.md) | [CHANGELOG.md](CHANGELOG.md) · [v3.0.0](docs/releases/v3.0.0.md) |
+| Changelog & Release Notes | [CHANGELOG.md](CHANGELOG.md) · [v3.0.1](docs/releases/v3.0.1.md) | [CHANGELOG.md](CHANGELOG.md) · [v3.0.1](docs/releases/v3.0.1.md) |
 | Security, Support & Contributing | [.github/SECURITY.md](.github/SECURITY.md) · [.github/SUPPORT.md](.github/SUPPORT.md) · [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) | [LICENSE](LICENSE) · [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
 
 ---
@@ -97,4 +99,4 @@ Building and testing the packages requires Windows x64, Node.js 24 (x64 with Zst
 .\scripts\package.ps1 -SkipUiTests
 ```
 
-Verified release artifacts are written to `release/v3.0.0/`. See [desktop/README.en.md](desktop/README.en.md) for daily development and targeted test commands.
+Verified release artifacts are written to `release/v3.0.1/`. See [desktop/README.en.md](desktop/README.en.md) for daily development and targeted test commands.

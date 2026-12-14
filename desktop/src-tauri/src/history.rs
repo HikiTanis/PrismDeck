@@ -9,7 +9,7 @@ use std::{
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::SystemTime,
 };
 use walkdir::WalkDir;
@@ -607,6 +607,9 @@ fn collect_codex_events(p: &Path, out: &mut Vec<RawEvent>) -> bool {
 
 fn collect_claude_code_events(p: &Path, out: &mut Vec<RawEvent>) -> bool {
     let Ok(file) = fs::File::open(p) else { return false };
+    let begin = out.len();
+    let mut sidechain = false;
+    let mut raw_id = String::new();
     let mut message_positions = HashMap::<String, usize>::new();
     let mut pending_start_ms: Option<i64> = None;
     let sid = p
@@ -619,7 +622,11 @@ fn collect_claude_code_events(p: &Path, out: &mut Vec<RawEvent>) -> bool {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if parent_id.is_none() && v.get("isSidechain").and_then(|b| b.as_bool()) == Some(true) {
+        if let Some(id) = v["sessionId"].as_str().filter(|s| !s.is_empty() && *s != raw_id) {
+            raw_id = id.to_owned();
+        }
+        sidechain |= v["isSidechain"].as_bool() == Some(true);
+        if parent_id.is_none() && sidechain {
             if let Some(pid) = v
                 .get("parentSessionId")
                 .or_else(|| v.get("parentUuid"))
@@ -730,6 +737,13 @@ fn collect_claude_code_events(p: &Path, out: &mut Vec<RawEvent>) -> bool {
         }
         out.push(event);
     }
+    let (id, parent) = crate::harnesses::claude_identity(p, &raw_id, sidechain, parent_id);
+    if id != sid || parent.is_some() {
+        for event in &mut out[begin..] {
+            event.session_id.clone_from(&id);
+            event.parent_id.clone_from(&parent);
+        }
+    }
     true
 }
 
@@ -821,7 +835,7 @@ fn collect_gemini_cli_events(p: &Path, out: &mut Vec<RawEvent>) -> bool {
     true
 }
 
-fn antigravity_session_id(path: &Path) -> Option<String> {
+pub(crate) fn antigravity_session_id(path: &Path) -> Option<String> {
     path.ancestors()
         .nth(3)?
         .file_name()
@@ -888,6 +902,8 @@ struct CachedHistoryFile {
 pub struct HistoryFileCache {
     pub reference_prices: crate::reference_prices::Prices,
     providers: HashMap<&'static str, HashMap<PathBuf, CachedHistoryFile>>,
+    calendar: HistoryCalendar,
+    disk_synced: HashSet<&'static str>,
     disk_path: Option<PathBuf>,
 }
 impl HistoryFileCache {
@@ -909,22 +925,25 @@ fn open_usage_cache(path: &Path) -> Option<rusqlite::Connection> {
 
 pub(crate) type SourceStamp = (FileStamp, Option<FileStamp>, Option<FileStamp>);
 
-fn stamp_key(stamp: SourceStamp) -> Option<String> {
+fn stamp_key(provider: &str, stamp: SourceStamp) -> Option<String> {
     fn key((size, modified): FileStamp) -> Option<String> {
         let nanos = modified.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_nanos();
         Some(format!("{size}:{nanos}"))
     }
-    Some(format!("price-{}-5:{}:{}:{}", crate::pricing::catalog_version(), key(stamp.0)?, stamp.1.and_then(key).unwrap_or_default(), stamp.2.and_then(key).unwrap_or_default()))
+    let revision = if provider == "claude-code" { 6 } else { 5 };
+    Some(format!("price-{}-{revision}:{}:{}:{}", crate::pricing::catalog_version(), key(stamp.0)?, stamp.1.and_then(key).unwrap_or_default(), stamp.2.and_then(key).unwrap_or_default()))
 }
 
 fn read_cached(db: &rusqlite::Connection, provider: &str, path: &Path, stamp: SourceStamp) -> Option<Vec<RawEvent>> {
     let mut lookup = db.prepare_cached(
         "SELECT events FROM history_v1 WHERE provider=?1 AND path=?2 AND stamp=?3",
     ).ok()?;
-    let blob: Vec<u8> = lookup.query_row(
-        rusqlite::params![provider, path.to_str()?, stamp_key(stamp)?], |r| r.get(0)
-    ).ok()?;
-    let mut events: Vec<RawEvent> = serde_json::from_slice(&blob).ok()?;
+    // Decode the borrowed SQLite blob before releasing the row. Large rollouts
+    // otherwise need a second full-size buffer just to populate the memory cache.
+    let mut events: Vec<RawEvent> = lookup.query_row(
+        rusqlite::params![provider, path.to_str()?, stamp_key(provider, stamp)?],
+        |row| Ok(serde_json::from_slice(row.get_ref(0)?.as_blob()?))
+    ).ok()?.ok()?;
     for event in &mut events {
         event.date = date_from_epoch_ms_local(event.timestamp_ms)?;
     }
@@ -954,6 +973,94 @@ fn parse_history_file(provider: &str, path: &Path) -> (bool, Vec<RawEvent>) {
 
 type HistorySources = Vec<(PathBuf, Arc<Vec<RawEvent>>)>;
 
+// Store contiguous runs, not copies of events or strings. Runs preserve file order,
+// including out-of-order dates and gaps left by duplicate responses.
+struct DayRun {
+    date: NaiveDate,
+    source: usize,
+    rows: std::ops::Range<usize>,
+}
+
+#[derive(Default)]
+struct HistoryCalendar {
+    sources: Vec<Weak<Vec<RawEvent>>>,
+    first_date: Option<NaiveDate>,
+    runs: Vec<DayRun>,
+}
+
+impl HistoryCalendar {
+    fn refresh(&mut self, sources: &HistorySources) {
+        // Immutable Arcs change on edits, removals or transient reads. Weak handles
+        // prevent address reuse without keeping old event buffers alive.
+        if self.sources.len() == sources.len()
+            && self.sources.iter().zip(sources).all(|(old, (_, current))| {
+                std::ptr::eq(old.as_ptr(), Arc::as_ptr(current))
+            })
+        {
+            return;
+        }
+        // First occurrence wins across files and dates, before range filtering.
+        // Most logs have a key for every event. Avoid repeated rehashing when a
+        // source changes, while reserving nothing for sources without keys.
+        let keyed = sources.iter()
+            .filter(|(_, rows)| rows.first().is_some_and(|e| e.response_key.is_some()))
+            .map(|(_, rows)| rows.len())
+            .sum();
+        let mut claimed = HashSet::with_capacity(keyed);
+        let mut runs: Vec<DayRun> = Vec::with_capacity(sources.len());
+        let mut first_date = None;
+        for (source, (_, records)) in sources.iter().enumerate() {
+            for (row, event) in records.iter().enumerate() {
+                let date = event.date;
+                first_date = Some(date.min(first_date.unwrap_or(date)));
+                if event.response_key.as_deref().is_some_and(|key| !claimed.insert(key)) {
+                    continue;
+                }
+                if let Some(last) = runs.last_mut() {
+                    if last.source == source && last.rows.end == row && last.date == date {
+                        last.rows.end += 1;
+                        continue;
+                    }
+                }
+                runs.push(DayRun { date, source, rows: row..row + 1 });
+            }
+        }
+        self.sources = sources.iter().map(|(_, events)| Arc::downgrade(events)).collect();
+        self.first_date = first_date;
+        self.runs = runs;
+    }
+}
+
+fn prune_stale_paths(
+    db: &mut rusqlite::Connection,
+    provider: &str,
+    paths: &[PathBuf],
+) -> rusqlite::Result<()> {
+    let live: HashSet<&str> = paths.iter().filter_map(|p| p.to_str()).collect();
+    let mut stale = Vec::new();
+    {
+        let mut stmt = db.prepare_cached("SELECT path FROM history_v1 WHERE provider = ?1")?;
+        let mut rows = stmt.query([provider])?;
+        while let Some(row) = rows.next()? {
+            let path = row.get_ref(0)?.as_str()?;
+            if !live.contains(path) {
+                stale.push(path.to_owned());
+            }
+        }
+    }
+    if !stale.is_empty() {
+        let tx = db.transaction()?;
+        for path in stale {
+            tx.execute(
+                "DELETE FROM history_v1 WHERE provider = ?1 AND path = ?2",
+                rusqlite::params![provider, path],
+            )?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 fn historical_sources(
     home_for: &impl Fn(&str) -> PathBuf,
     filter: &str,
@@ -963,7 +1070,8 @@ fn historical_sources(
     let mut ag_ids = HashSet::new();
     // Share one connection across the selected providers, including its prepared
     // statements. Keep write transactions short and outside the log scan.
-    let mut disk = cache.disk_path.as_deref().and_then(open_usage_cache);
+    let mut disk = std::cell::OnceCell::new();
+    let open_disk = || cache.disk_path.as_deref().and_then(open_usage_cache);
     for provider in [
         "antigravity",
         "dsh",
@@ -992,9 +1100,11 @@ fn historical_sources(
         let mut transient = HashMap::new();
         for path in &paths {
             let Some(stamp) = source_stamp(provider, path) else { continue };
-            if let Some(entry) = previous.remove(path).filter(|entry| entry.stamp == stamp) {
-                files.insert(path.clone(), entry);
-            } else if let Some(events) = disk.as_ref().and_then(|db| read_cached(db, provider, path, stamp)) {
+            if let Some((key, entry)) = previous.remove_entry(path).filter(|(_, entry)| entry.stamp == stamp) {
+                files.insert(key, entry);
+            } else if let Some(events) = disk.get_or_init(open_disk).as_ref()
+                .and_then(|db| read_cached(db, provider, path, stamp))
+            {
                 files.insert(path.clone(), CachedHistoryFile { stamp, events: Arc::new(events) });
             } else {
                 missing.push((path, stamp));
@@ -1002,7 +1112,11 @@ fn historical_sources(
         }
         // Decode independent files concurrently on cold starts. Publish in traversal order
         // below, so the owner of a duplicate response does not depend on thread timing.
-        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(4);
+        let workers = if missing.is_empty() {
+            0
+        } else {
+            std::thread::available_parallelism().map_or(1, usize::from).min(4)
+        };
         let cursor = std::sync::atomic::AtomicUsize::new(0);
         let parsed = std::thread::scope(|scope| {
             let mut workers_out = Vec::new();
@@ -1019,7 +1133,7 @@ fn historical_sources(
             workers_out.into_iter().flat_map(|w| w.join().expect("history reader failed")).collect::<Vec<_>>()
         });
         if !parsed.is_empty() {
-            let tx = disk.as_mut().and_then(|db| db.transaction().ok());
+            let tx = disk.get_mut().and_then(Option::as_mut).and_then(|db| db.transaction().ok());
             let mut insert = tx.as_ref().and_then(|tx| {
                 tx.prepare_cached("INSERT OR REPLACE INTO history_v1 VALUES(?1,?2,?3,?4)").ok()
             });
@@ -1029,7 +1143,7 @@ fn historical_sources(
                     continue;
                 }
                 if let (Some(stmt), Some(name)) = (insert.as_mut(), path.to_str()) {
-                    if let (Some(key), Ok(blob)) = (stamp_key(stamp), serde_json::to_vec(&events)) {
+                    if let (Some(key), Ok(blob)) = (stamp_key(provider, stamp), serde_json::to_vec(&events)) {
                         let _ = stmt.execute(rusqlite::params![provider, name, key, blob]);
                     }
                 }
@@ -1038,30 +1152,16 @@ fn historical_sources(
             drop(insert);
             if let Some(tx) = tx { let _ = tx.commit(); }
         }
-        if let Some(db) = disk.as_mut() {
-            let live_paths: HashSet<&str> = paths.iter().filter_map(|p| p.to_str()).collect();
-            let stale: Vec<String> = db
-                .prepare_cached("SELECT path FROM history_v1 WHERE provider = ?1")
-                .ok()
-                .and_then(|mut stmt| {
-                    stmt.query_map([provider], |r| r.get::<_, String>(0))
-                        .ok()
-                        .map(|rows| {
-                            rows.flatten()
-                                .filter(|p| !live_paths.contains(p.as_str()))
-                                .collect()
-                        })
-                })
-                .unwrap_or_default();
-            if !stale.is_empty() {
-                if let Ok(tx) = db.transaction() {
-                    for old in stale {
-                        let _ = tx.execute(
-                            "DELETE FROM history_v1 WHERE provider = ?1 AND path = ?2",
-                            rusqlite::params![provider, old],
-                        );
-                    }
-                    let _ = tx.commit();
+        // Reconcile disk paths on first use and removals. Retry failed scans and
+        // transient reads; switching periods over the same files needs no SQLite.
+        if !previous.is_empty() || files.len() != paths.len() {
+            cache.disk_synced.remove(provider);
+        }
+        if cache.disk_path.is_some() && !cache.disk_synced.contains(provider) {
+            disk.get_or_init(open_disk);
+            if let Some(db) = disk.get_mut().and_then(Option::as_mut) {
+                if prune_stale_paths(db, provider, &paths).is_ok() && paths.len() == files.len() {
+                    cache.disk_synced.insert(provider);
                 }
             }
         }
@@ -1091,7 +1191,7 @@ pub fn build_usage_history(
     };
 
     let sources = historical_sources(&home_for, provider_filter, cache);
-    let events = || sources.iter().flat_map(|(_, records)| records.iter());
+    cache.calendar.refresh(&sources);
     let today = Local::now().date_naive();
     let (start_date, end_date) = match range_key {
         "today" => (today, today),
@@ -1106,9 +1206,7 @@ pub fn build_usage_history(
             today,
         ),
         "all" => {
-            let min_d = events()
-                .map(|e| e.date)
-                .min()
+            let min_d = cache.calendar.first_date
                 .unwrap_or(today - ChronoDuration::days(29));
             (min_d, today)
         }
@@ -1130,7 +1228,7 @@ pub fn build_usage_history(
     }
 
     #[derive(Default)]
-    struct DayAcc {
+    struct DayAcc<'a> {
         out: u64,
         inp: u64,
         cache: u64,
@@ -1142,8 +1240,8 @@ pub fn build_usage_history(
         measured_out: u128,
         measured_ms: u128,
         speed_peak: f64,
-        by_prov: BTreeMap<String, (u64, u64, u64, usize, f64, u64)>,
-        by_model: BTreeMap<String, (usize, u64, u128, u128, f64, bool)>,
+        by_prov: BTreeMap<&'a str, (u64, u64, u64, usize, f64, u64)>,
+        by_model: BTreeMap<&'a str, (usize, u64, u128, u128, f64, bool)>,
     }
 
     let mut days_map: BTreeMap<NaiveDate, DayAcc> = BTreeMap::new();
@@ -1155,23 +1253,23 @@ pub fn build_usage_history(
         }
     }
 
-    let mut effort_map: HashMap<String, (usize, u64, u128, u128)> = HashMap::new();
+    let mut effort_map: HashMap<&str, (usize, u64, u128, u128)> = HashMap::new();
     let mut model_map: BTreeMap<
-        String,
-        (HashSet<String>, usize, u64, u64, u64, u128, u128, f64, bool, u64),
+        &str,
+        (HashSet<&str>, usize, u64, u64, u64, u128, u128, f64, bool, u64),
     > = BTreeMap::new();
 
     let references = &cache.reference_prices;
     let mut coverage: HashMap<&str, (usize, usize)> = HashMap::new();
-    let mut claimed_responses = HashSet::new();
     let mut agent_totals: HashMap<(&str, &str), AgentTreeItem> = HashMap::new();
-    for (path, ev) in sources
+    for (path, ev) in cache.calendar.runs
         .iter()
-        .flat_map(|(path, records)| records.iter().map(move |ev| (path, ev)))
+        .filter(|run| run.date == today || (prev_start..=end_date).contains(&run.date))
+        .flat_map(|run| {
+            let (path, records) = &sources[run.source];
+            records[run.rows.clone()].iter().map(move |ev| (path, ev))
+        })
     {
-        if ev.response_key.as_deref().is_some_and(|key| !claimed_responses.insert(key)) {
-            continue;
-        }
         let timed_pair = ev
             .measured_duration_ms
             .filter(|&ms| ms > 0 && ev.output_tokens > 0)
@@ -1225,10 +1323,16 @@ pub fn build_usage_history(
         agent.input_tokens += ev.input_tokens;
         if ev.timestamp_ms >= agent.updated_ms {
             agent.updated_ms = ev.timestamp_ms;
-            agent.model = Some(ev.model.clone());
+            if agent.model.as_deref() != Some(ev.model.as_str()) {
+                agent.model = Some(ev.model.clone());
+            }
             agent.effort.clone_from(&ev.effort);
         }
-        let custom_ref = references.get(&ev.model.to_ascii_lowercase());
+        let custom_ref = if ev.api_usd.is_none() && !references.is_empty() {
+            references.get(&ev.model.to_ascii_lowercase())
+        } else {
+            None
+        };
         let api_usd = ev.api_usd.or_else(|| {
             custom_ref.map(|p| {
                 p.cost(
@@ -1278,7 +1382,7 @@ pub fn build_usage_history(
                 d_acc.speed_peak = rate;
             }
         }
-        let p_slot = d_acc.by_prov.entry(ev.provider.clone()).or_default();
+        let p_slot = d_acc.by_prov.entry(&ev.provider).or_default();
         p_slot.0 += ev.output_tokens;
         p_slot.1 += ev.input_tokens;
         p_slot.2 += ev.cache_read_tokens;
@@ -1286,7 +1390,7 @@ pub fn build_usage_history(
         p_slot.3 += 1;
         p_slot.4 += api_usd.unwrap_or(0.0);
 
-        let m_slot = d_acc.by_model.entry(ev.model.clone()).or_default();
+        let m_slot = d_acc.by_model.entry(&ev.model).or_default();
         m_slot.0 += 1;
         m_slot.1 += ev.output_tokens;
         if let Some((mo, mm)) = timed_pair {
@@ -1298,7 +1402,7 @@ pub fn build_usage_history(
             m_slot.5 = true;
         }
 
-        let eff = effort_map.entry(ev.effort.clone()).or_default();
+        let eff = effort_map.entry(&ev.effort).or_default();
         eff.0 += 1;
         eff.1 += ev.output_tokens;
         if let Some((mo, mm)) = timed_pair {
@@ -1306,8 +1410,8 @@ pub fn build_usage_history(
             eff.3 += mm;
         }
 
-        let gm = model_map.entry(ev.model.clone()).or_default();
-        gm.0.insert(ev.provider.clone());
+        let gm = model_map.entry(&ev.model).or_default();
+        gm.0.insert(&ev.provider);
         gm.1 += 1;
         gm.2 += ev.output_tokens;
         gm.3 += ev.input_tokens;
@@ -1363,7 +1467,7 @@ pub fn build_usage_history(
             .by_prov
             .into_iter()
             .map(|(provider, (o, i, c, r, u, w))| DailyProviderSlice {
-                provider,
+                provider: provider.to_owned(),
                 output_tokens: o,
                 input_tokens: i,
                 cache_read_tokens: c,
@@ -1378,7 +1482,7 @@ pub fn build_usage_history(
             .into_iter()
             .map(
                 |(model, (reqs, out_t, mo, mm, usd, has_price))| DailyModelSlice {
-                    model,
+                    model: model.to_owned(),
                     requests: reqs,
                     output_tokens: out_t,
                     share_pct: if acc.out > 0 {
@@ -1452,13 +1556,13 @@ pub fn build_usage_history(
         .into_iter()
         .map(
             |(model, (provs, reqs, out_t, in_t, cache_t, mo, mm, usd, priced, writes))| {
-                let mut providers: Vec<String> = provs.into_iter().collect();
+                let mut providers: Vec<String> = provs.into_iter().map(str::to_owned).collect();
                 providers.sort();
-                let (reference_requests, unpriced_requests) = coverage.get(model.as_str()).copied().unwrap_or_default();
+                let (reference_requests, unpriced_requests) = coverage.get(model).copied().unwrap_or_default();
                 ModelBreakdownRow {
                     reference_requests, unpriced_requests,
                     reference_price: references.get(&model.to_ascii_lowercase()).copied(),
-                    model,
+                    model: model.to_owned(),
                     providers,
                     requests: reqs,
                     output_tokens: out_t,
@@ -1576,6 +1680,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn claude_agent_ids_agree_across_catalog_history_and_cockpit() {
+        let home = std::env::temp_dir().join(format!("prism-claude-identity-{}", std::process::id()));
+        let base = home.join("projects/p/main/subagents");
+        fs::create_dir_all(&base).unwrap();
+        let path = base.join("agent-123.jsonl");
+        fs::write(&path, r#"{"type":"assistant","sessionId":"main","timestamp":"2026-12-10T08:00:00Z","message":{"id":"answer","usage":{"input_tokens":10,"output_tokens":7}}}"#).unwrap();
+        let cat = crate::harnesses::read_native_catalog("claude-code", home.to_str(), "zh").unwrap();
+        let row = &cat.projects[0].sessions[0];
+        let detail = crate::telemetry::parse_claude_code_session_detail(&path).unwrap();
+        let mut events = Vec::new();
+        assert!(collect_claude_code_events(&path, &mut events));
+        assert_eq!(row.id, "main::subagent::agent-123");
+        assert_eq!(row.id, detail.summary.session_id);
+        assert_eq!(row.id, events[0].session_id);
+        assert_eq!(events[0].parent_id.as_deref(), Some("main"));
+        assert_eq!(detail.summary.parent_id, events[0].parent_id);
+        assert_eq!(events[0].output_tokens, 7);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    #[ignore = "synthetic usage history benchmark"]
+    fn benchmark_period_changes() {
+        use std::fmt::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "prism-history-bench-{}-{}", std::process::id(), crate::telemetry::now_ms()
+        ));
+        let logs = dir.join("sessions");
+        fs::create_dir_all(&logs).unwrap();
+        let homes = HashMap::from([("codex".into(), dir.to_string_lossy().into_owned())]);
+        let mut cache = HistoryFileCache::with_disk(dir.join("usage.sqlite"));
+        let today = Local::now().date_naive();
+        for n in 0..120 {
+            let time = (today - ChronoDuration::days(n % 60))
+                .and_hms_opt(12, 0, 0).unwrap().and_local_timezone(Local).unwrap().to_rfc3339();
+            let mut buf = String::new();
+            writeln!(buf, r#"{{"timestamp":"{time}","type":"session_meta","payload":{{"id":"s-{n}"}}}}"#).unwrap();
+            for i in 0..1000 {
+                writeln!(buf, r#"{{"timestamp":"{time}","type":"token_usage_record","payload":{{"model":"gpt-6.3-astra","response_id":"r-{n}-{i}","usage":{{"input_tokens":2500,"cached_input_tokens":1500,"output_tokens":240}}}}}}"#).unwrap();
+            }
+            fs::write(logs.join(format!("s-{n}.jsonl")), buf).unwrap();
+        }
+        let mut report = |range| build_usage_history(&homes, range, "codex", &[], &mut cache);
+        let start = std::time::Instant::now();
+        let warmed = report("today");
+        eprintln!("cold {:?} {}", start.elapsed(), warmed.total_requests);
+        for range in ["today", "7d", "all"] {
+            let mut timings = vec![];
+            for _ in 0..9 {
+                let start = std::time::Instant::now();
+                let result = report(range);
+                timings.push(start.elapsed());
+                assert_eq!(result.total_requests, match range { "today" => 2_000, "7d" => 14_000, _ => 120_000 });
+            }
+            timings.sort();
+            eprintln!("{range} median {:?} min {:?}", timings[4], timings[0]);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn codex_request_model_and_cost_match_history_and_session_detail() {
         let path = std::env::temp_dir().join(format!(
             "prism-astra-{}-{}.jsonl", std::process::id(), crate::telemetry::now_ms()
@@ -1628,6 +1793,48 @@ mod tests {
         assert_eq!(scan().total_output_tokens, 7);
         write("a.jsonl", &[meta("child", 5), usage("edited", 8, 18)]);
         assert_eq!(scan().total_output_tokens, 18);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn calendar_preserves_ownership_across_ranges_and_drops_deleted_sources() {
+        let dir = std::env::temp_dir().join(format!("prism-calendar-{}", crate::telemetry::now_ms()));
+        let logs = dir.join("sessions");
+        fs::create_dir_all(&logs).unwrap();
+        let homes = HashMap::from([
+            ("codex".into(), dir.to_string_lossy().into_owned()),
+            ("claude-code".into(), dir.to_string_lossy().into_owned()),
+        ]);
+        let today = Local::now().date_naive();
+        let usage = |days: i64, id: &str, output: u64| {
+            let noon = (today - ChronoDuration::days(days))
+                .and_hms_opt(12, 0, 0).unwrap().and_local_timezone(Local).unwrap();
+            serde_json::json!({"timestamp":noon.to_rfc3339(),"type":"token_usage_record",
+                "payload":{"response_id":id, "usage":{"output_tokens":output}}}).to_string()
+        };
+        fs::write(logs.join("a.jsonl"), usage(12, "dup", 1)).unwrap();
+        fs::write(logs.join("b.jsonl"), [
+            usage(0, "one", 10), usage(0, "dup", 1000), usage(0, "two", 20),
+            usage(2, "prior", 5), usage(1, "previous", 15), usage(0, "three", 30),
+        ].join("\n")).unwrap();
+        let db = dir.join("usage.sqlite");
+        let mut cache = HistoryFileCache::with_disk(db.clone());
+        let mut scan = |range, source| build_usage_history(&homes, range, source, &[], &mut cache);
+        let current = scan("today", "codex");
+        assert_eq!((current.total_requests, current.total_output_tokens), (3, 60));
+        assert_eq!(current.output_delta_pct, Some(300.0));
+        let previous = scan("yesterday", "codex");
+        assert_eq!((previous.total_output_tokens, previous.today_output_tokens), (15, 60));
+        assert_eq!(previous.output_delta_pct, Some(200.0));
+        assert_eq!(scan("all", "codex").total_output_tokens, 81);
+        assert_eq!(scan("all", "claude-code").total_requests, 0);
+        assert_eq!(scan("today", "codex").total_output_tokens, 60);
+        fs::remove_file(logs.join("a.jsonl")).unwrap();
+        assert_eq!(scan("today", "codex").total_output_tokens, 1060);
+        let rows: usize = rusqlite::Connection::open(&db).unwrap().query_row(
+            "SELECT COUNT(*) FROM history_v1 WHERE provider = 'codex'", [], |r| r.get(0)
+        ).unwrap();
+        assert_eq!(rows, 1);
         fs::remove_dir_all(dir).unwrap();
     }
 

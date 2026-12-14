@@ -1,9 +1,12 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
+using System.Threading.Tasks;
 
 namespace CodexConversationManager;
 
@@ -23,11 +26,13 @@ internal static class ConversationStorage
 		return MoveToTrash(session, projectPath, new SessionInfo[1] { session });
 	}
 
-	public static DeletedSessionResult MoveToTrash(SessionInfo session, string projectPath, IEnumerable<SessionInfo> affectedSessions)
+	public static DeletedSessionResult MoveToTrash(SessionInfo session, string projectPath, IEnumerable<SessionInfo> affectedSessions, DeletionHeaders headers = null,
+		CodexAppServerThreadDeletion.Batch batch = null)
 	{
 		string codexHome = CodexCatalog.ResolveCodexHome();
-		List<DeletionTarget> targets = PrepareDeletionTargets(session, projectPath, affectedSessions);
-		CodexDesktopProjectRegistry.EnsureImportCanWrite(codexHome);
+		batch?.EnsureReady(codexHome, session.ThreadId);
+		List<DeletionTarget> targets = PrepareDeletionTargets(session, projectPath, affectedSessions, headers?.ReviewedGraph, headers);
+		CodexDesktopProjectRegistry.EnsureImportCanWrite(codexHome, batch);
 		string trashRoot = TrashRoot;
 		string datedDirectory = Path.Combine(trashRoot, DateTime.Now.ToString("yyyy-MM-dd"));
 		Directory.CreateDirectory(datedDirectory);
@@ -36,6 +41,8 @@ internal static class ConversationStorage
 		{
 			foreach (DeletionTarget target in targets)
 			{
+				ValidatePhysicalFile(target.SourcePath);
+				headers?.CheckStagingSize(target.SourcePath);
 				string fileName = Guid.NewGuid().ToString("N") + (RolloutStorage.IsCompressed(target.SourcePath) ? ".jsonl.zst" : ".jsonl");
 				string backupPath = UniqueFilePath(datedDirectory, fileName);
 				if (!TextHelpers.IsWithin(backupPath, trashRoot))
@@ -50,13 +57,13 @@ internal static class ConversationStorage
 				};
 				staged.Metadata = CreateTrashMetadata(target, staged.BackupPath);
 				File.Copy(target.SourcePath, staged.BackupPath);
-				if (ProjectPayloadService.Sha256File(target.SourcePath) != ProjectPayloadService.Sha256File(staged.BackupPath))
-					throw new IOException("会话在备份过程中发生变化，未执行删除。");
+				target.ExpectedHash = ProjectPayloadService.Sha256File(staged.BackupPath);
+				headers?.VerifyContent(target.SourcePath, target.ExpectedHash);
 				stagedCopies.Add(staged);
 				WriteMetadata(staged.SidecarPath, staged.Metadata);
 			}
             LinkFragmentBackups(stagedCopies);
-			OfficialThreadDeletionResult officialDeletion = CodexAppServerThreadDeletion.DeleteThread(codexHome, session.ThreadId);
+			DeleteReviewedRoot(codexHome, session, targets, headers, batch);
 			foreach (StagedTrashCopy staged in stagedCopies)
 			{
 				staged.Metadata["official_delete"] = true;
@@ -66,18 +73,8 @@ internal static class ConversationStorage
 			ThreadIndexRemovalResult indexRemoval;
 			DesktopCatalogRemovalResult catalogRemoval;
 			DesktopThreadRemovalResult desktopRemoval;
-			RemoveThreadVisibility(codexHome, targets.Select((DeletionTarget target) => target.Session.ThreadId), out indexRemoval, out catalogRemoval, out desktopRemoval);
-			foreach (DeletionTarget target in targets)
-			{
-				if (File.Exists(target.SourcePath))
-				{
-					File.Delete(target.SourcePath);
-				}
-				if (File.Exists(target.SourcePath))
-				{
-					throw new IOException("Codex 官方删除已返回成功，但原会话文件仍存在：\n" + target.SourcePath);
-				}
-			}
+			RemoveThreadVisibility(codexHome, targets.Select(t => t.Session.ThreadId), out indexRemoval, out catalogRemoval, out desktopRemoval, batch);
+			CheckFragments(targets, remove: true);
 			foreach (StagedTrashCopy staged in stagedCopies)
 			{
 				staged.Metadata["index_backup_path"] = indexRemoval.BackupPath ?? string.Empty;
@@ -90,7 +87,7 @@ internal static class ConversationStorage
 		{
 			// Failure/timeout does not prove thread/delete had no side effects.
 			// Never discard recovery copies, including when staging itself failed.
-			throw new InvalidOperationException("删除未完成或结果不明确。所有已创建的回收站副本均已保留，请刷新并核对后恢复。备份目录：\n" + datedDirectory, operationError);
+			throw new InvalidOperationException("删除未完成或结果不明确。所有已创建的回收站副本均已保留，请刷新并核对后恢复。备份目录：\n" + datedDirectory + "\n" + operationError.Message, operationError);
 		}
 
 		StagedTrashCopy rootCopy = stagedCopies.First((StagedTrashCopy staged) => string.Equals(staged.Target.Session.ThreadId, session.ThreadId, StringComparison.OrdinalIgnoreCase));
@@ -109,24 +106,16 @@ internal static class ConversationStorage
 		return DeletePermanently(session, new SessionInfo[1] { session });
 	}
 
-	public static DeletedSessionResult DeletePermanently(SessionInfo session, IEnumerable<SessionInfo> affectedSessions)
+	public static DeletedSessionResult DeletePermanently(SessionInfo session, IEnumerable<SessionInfo> affectedSessions, DeletionHeaders headers = null,
+		CodexAppServerThreadDeletion.Batch batch = null)
 	{
 		string codexHome = CodexCatalog.ResolveCodexHome();
-		List<DeletionTarget> targets = PrepareDeletionTargets(session, ResolveProjectPath(session, null), affectedSessions);
-		CodexDesktopProjectRegistry.EnsureImportCanWrite(codexHome);
-		CodexAppServerThreadDeletion.DeleteThread(codexHome, session.ThreadId);
-		RemoveThreadVisibility(codexHome, targets.Select((DeletionTarget target) => target.Session.ThreadId), out _, out _, out _);
-		foreach (DeletionTarget target in targets)
-		{
-			if (File.Exists(target.SourcePath))
-			{
-				File.Delete(target.SourcePath);
-			}
-			if (File.Exists(target.SourcePath))
-			{
-				throw new IOException("Codex 官方删除已返回成功，但原会话文件仍存在：\n" + target.SourcePath);
-			}
-		}
+		batch?.EnsureReady(codexHome, session.ThreadId);
+		List<DeletionTarget> targets = PrepareDeletionTargets(session, ResolveProjectPath(session, null), affectedSessions, headers?.ReviewedGraph, headers);
+		CodexDesktopProjectRegistry.EnsureImportCanWrite(codexHome, batch);
+		DeleteReviewedRoot(codexHome, session, targets, headers, batch);
+		RemoveThreadVisibility(codexHome, targets.Select(t => t.Session.ThreadId), out _, out _, out _, batch);
+		CheckFragments(targets, remove: true);
 		return new DeletedSessionResult
 		{
 			OriginalPath = targets[0].SourcePath,
@@ -134,6 +123,57 @@ internal static class ConversationStorage
 			PermanentlyDeleted = true,
 			AffectedConversationCount = targets.Select(t => t.Session.ThreadId).Distinct(StringComparer.OrdinalIgnoreCase).Count()
 		};
+	}
+
+	private static void DeleteReviewedRoot(string home, SessionInfo root, List<DeletionTarget> targets,
+		DeletionHeaders headers, CodexAppServerThreadDeletion.Batch batch)
+	{
+		using var single = batch == null ? CodexAppServerThreadDeletion.OpenBatch(home, new[] { root.ThreadId }) : null;
+		// A preview graph is sufficient for staging only. Rebuild after copying,
+		// including SQLite edges and any new descendants and shared fragments.
+		var current = PrepareDeletionTargets(root, targets[0].ProjectPath, targets.Select(t => t.Session), headers: headers);
+		if (!new HashSet<string>(targets.Select(t => t.SourcePath), StringComparer.Ordinal).SetEquals(current.Select(t => t.SourcePath)))
+			throw new IOException("会话文件范围已变化，请重新核查。");
+		foreach (var target in targets)
+		{
+			ValidatePhysicalFile(target.SourcePath);
+			string hash = ProjectPayloadService.Sha256File(target.SourcePath);
+			headers?.VerifyContent(target.SourcePath, hash);
+			if (target.ExpectedHash != null && target.ExpectedHash != hash)
+				throw new IOException("会话在备份过程中发生变化，未执行删除。");
+			target.ExpectedHash = hash;
+		}
+		(batch ?? single).Delete(home, root.ThreadId);
+		// Do not remove a replacement's index entry, even on the legacy UI path.
+		CheckFragments(targets, remove: false);
+	}
+
+	private static void ValidatePhysicalFile(string path)
+	{
+		for (var current = ValidateSessionTargetPath(path); !string.IsNullOrEmpty(current); current = Path.GetDirectoryName(current))
+		{
+			if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+				throw new IOException("会话路径已变为链接，未继续清理。");
+			if (string.Equals(current, CodexCatalog.ResolveCodexHome(), StringComparison.OrdinalIgnoreCase)) break;
+		}
+	}
+
+	private static void CheckFragments(IEnumerable<DeletionTarget> targets, bool remove)
+	{
+		foreach (var target in targets)
+		{
+			string path = ValidateSessionTargetPath(target.SourcePath);
+			try { ValidatePhysicalFile(path); }
+			catch (FileNotFoundException) { continue; }
+			catch (DirectoryNotFoundException) { continue; }
+			// The native server may have removed only the current head. Never
+			// delete a replaced file just because its path was in the preview.
+			if (target.ExpectedHash != ProjectPayloadService.Sha256File(path))
+				throw new IOException("官方请求期间会话文件已被替换，已停止清理。请刷新并核对。");
+			if (!remove) continue;
+			File.Delete(path);
+			if (File.Exists(path)) throw new IOException("Codex 官方删除已返回成功，但原会话文件仍存在：\n" + path);
+		}
 	}
 
 	public static List<TrashSessionInfo> ReadTrash()
@@ -428,7 +468,230 @@ internal static class ConversationStorage
 		return path;
 	}
 
-	private static List<DeletionTarget> PrepareDeletionTargets(SessionInfo root, string rootProjectPath, IEnumerable<SessionInfo> affectedSessions)
+	// One operation only. A strict catalog scan can supply the initial preview.
+	// Re-enumerate the strict tree, re-read each header and
+	// the live SQLite edges before each native delete. Never reuse a parse based
+	// on timestamps or file length, even for a different root in the same batch.
+	internal sealed class DeletionHeaders
+	{
+		internal bool AllowDiskCache { get; set; }
+		internal DeletionGraph ReviewedGraph { get; set; }
+		private (string home, string[] files, ThreadIndexMetadata[] identities)? previewScan;
+		private readonly ConcurrentDictionary<string, (long size, long count, string hash, ThreadIndexMetadata identity)> entries =
+			new(StringComparer.Ordinal);
+		private readonly Dictionary<string, HashSet<string>> reviewedFiles = new(StringComparer.OrdinalIgnoreCase);
+		private readonly Dictionary<string, string> reviewedHashes = new(StringComparer.Ordinal);
+
+		internal void BeginScan()
+		{
+			previewScan = null;
+			ReviewedGraph = null;
+			entries.Clear();
+			reviewedFiles.Clear();
+			reviewedHashes.Clear();
+		}
+
+		internal void CompleteScan(string home, string[] files)
+		{
+			var identities = new ThreadIndexMetadata[files.Length];
+			for (int i = 0; i < files.Length; i++)
+			{
+				if (!entries.TryGetValue(files[i], out var proof) || proof.count <= 0 || proof.count > proof.size ||
+					string.IsNullOrEmpty(proof.hash) || proof.identity == null)
+					throw new IOException("Missing verified conversation header: " + files[i]);
+				identities[i] = proof.identity;
+			}
+			previewScan = (home, files, identities);
+		}
+
+		internal (string home, string[] files, ThreadIndexMetadata[] identities)? TakeScan(string home, bool preview)
+		{
+			var scan = previewScan;
+			previewScan = null;
+			return preview && scan?.home == home ? scan : null;
+		}
+
+		internal void ReviewFiles(string id, List<string> files) =>
+			reviewedFiles[id] = new HashSet<string>(files, StringComparer.Ordinal);
+
+		internal void VerifyFiles(string id, List<string> files)
+		{
+			if (!reviewedFiles.TryGetValue(id, out var expected) || !expected.SetEquals(files))
+				throw new IOException("Conversation fragments changed. Review the deletion scope again.");
+		}
+
+		internal void ReviewContent(string path, string hash) => reviewedHashes[path] = hash;
+
+		// Reject obvious changes before creating a copy. Matching sizes never
+		// replace the hash checks on both the staged copy and the live file.
+		internal void CheckStagingSize(string path)
+		{
+			if (!entries.TryGetValue(path, out var reviewed) || new FileInfo(path).Length != reviewed.size)
+				throw new IOException("Conversation changed before staging. Review the deletion scope again.");
+		}
+
+		internal void VerifyContent(string path, string hash)
+		{
+			if (!reviewedHashes.TryGetValue(path, out var expected) || hash != expected)
+				throw new IOException("Conversation content changed. Review the deletion scope again.");
+		}
+
+		// Hash the bytes actually supplied to the decoder, including read-ahead.
+		// Reopening the path to build this proof after parsing could instead bind
+		// an old identity to a replacement file. The wrapper disallows seeking.
+		internal sealed class HeaderInput : Stream
+		{
+			private readonly FileStream input;
+			private readonly SHA256Cng hash = new();
+			private string digest;
+			internal readonly long Size;
+			internal long Count { get; private set; }
+
+			internal HeaderInput(string path)
+			{
+				input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete,
+					1, FileOptions.SequentialScan);
+				Size = input.Length;
+			}
+
+			public override int Read(byte[] buffer, int offset, int count)
+			{
+				int n = input.Read(buffer, offset, count);
+				// The desktop list may keep reading to find a user message.
+				if (digest == null && n > 0)
+				{
+					hash.TransformBlock(buffer, offset, n, buffer, offset);
+					Count += n;
+				}
+				return n;
+			}
+
+			internal string Finish()
+			{
+				if (digest != null) return digest;
+				if (input.Length != Size || Count > Size)
+					throw new IOException("Conversation changed while checking its header.");
+				hash.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+				return digest = Convert.ToBase64String(hash.Hash);
+			}
+
+			protected override void Dispose(bool disposing)
+			{
+				if (disposing) { input.Dispose(); hash.Dispose(); }
+				base.Dispose(disposing);
+			}
+			public override bool CanRead => true;
+			public override bool CanSeek => false;
+			public override bool CanWrite => false;
+			public override long Length => Size;
+			public override long Position { get => Count; set => throw new NotSupportedException(); }
+			public override void Flush() { }
+			public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+			public override void SetLength(long value) => throw new NotSupportedException();
+			public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+		}
+
+		internal void Remember(string path, long size, long count, string hash, ThreadIndexMetadata identity) =>
+			entries[path] = (size, count, hash, identity);
+
+		internal void Record(string path, HeaderInput raw, string line, Dictionary<string, object> payload) =>
+			Remember(path, raw.Size, raw.Count, raw.Finish(), TargetedThreadIndexer.DeletionIdentity(path, line, payload));
+
+		internal ThreadIndexMetadata Read(string path, byte[] scratch = null)
+		{
+			if (entries.TryGetValue(path, out var previous))
+			{
+				using var check = new HeaderInput(path);
+				// Size only invalidates the proof (including an unterminated line
+				// extended at EOF). A match always requires the full prefix hash.
+				if (check.Size == previous.size && previous.count > 0)
+				{
+					scratch ??= new byte[65536];
+					while (check.Count < previous.count)
+						if (check.Read(scratch, 0, (int)Math.Min(scratch.Length, previous.count - check.Count)) == 0)
+							throw new EndOfStreamException("Conversation changed during header verification.");
+					if (check.Finish() == previous.hash) return previous.identity;
+				}
+			}
+			using var raw = new HeaderInput(path);
+			using var reader = TargetedThreadIndexer.OpenHeaderReader(path, raw);
+			string line = TargetedThreadIndexer.ReadHeaderLine(path, reader);
+			var identity = TargetedThreadIndexer.DeletionIdentity(path, line);
+			Remember(path, raw.Size, raw.Count, raw.Finish(), identity);
+			return identity;
+		}
+	}
+
+	internal sealed class DeletionGraph
+	{
+		internal readonly Dictionary<string, List<string>> Paths = new(StringComparer.OrdinalIgnoreCase);
+		internal readonly Dictionary<string, HashSet<string>> Modes = new(StringComparer.OrdinalIgnoreCase);
+		internal readonly Dictionary<string, HashSet<string>> Children = new(StringComparer.OrdinalIgnoreCase);
+		internal readonly Dictionary<string, List<Guid>> Rollouts = new(StringComparer.OrdinalIgnoreCase);
+		internal readonly Dictionary<Guid, List<string>> Dependents = new();
+
+		private void AddEdge(string id, string parent)
+		{
+			if (string.IsNullOrWhiteSpace(parent)) return;
+			if (!Children.TryGetValue(parent, out var set))
+				Children[parent] = set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+			set.Add(id);
+		}
+
+		private static ThreadIndexMetadata[] ReadIdentities(string[] files, DeletionHeaders headers)
+		{
+			var identities = new ThreadIndexMetadata[files.Length];
+			var failures = new Exception[files.Length];
+			Parallel.For(0, files.Length, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(4, Environment.ProcessorCount) },
+				() => new byte[65536], (i, _, scratch) =>
+			{
+				try { identities[i] = headers == null ? TargetedThreadIndexer.ReadIdentityMetadata(files[i]) : headers.Read(files[i], scratch); }
+				catch (Exception e) { failures[i] = e; }
+				return scratch;
+			}, _ => { });
+			foreach (var error in failures)
+				if (error != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+			return identities;
+		}
+
+		internal DeletionGraph(DeletionHeaders headers, bool preview = false)
+		{
+			string home = CodexCatalog.ResolveCodexHome();
+			// Only the first batch preview can consume the catalog snapshot. A
+			// pre-send check always reopens every path, even without a preview.
+			var scan = headers?.TakeScan(home, preview);
+			var files = scan?.files ?? RolloutStorage.EnumerateStrict(home).ToArray();
+			var identities = scan?.identities ?? ReadIdentities(files, headers);
+			for (int i = 0; i < files.Length; i++)
+			{
+				string file = files[i];
+				var metadata = identities[i];
+				string id = metadata.Id;
+				if (!Paths.TryGetValue(id, out var fragments))
+				{
+					Paths[id] = fragments = new List<string>();
+					Modes[id] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+					Rollouts[id] = new List<Guid>();
+				}
+				fragments.Add(file);
+				Modes[id].Add(metadata.HistoryMode ?? "");
+				AddEdge(id, metadata.ParentThreadId);
+				if (CodexRolloutHistory.TryGetFileIds(file, out _, out var rolloutId))
+					Rollouts[id].Add(rolloutId);
+				if (Guid.TryParse(metadata.HistoryBaseRolloutId, out var baseId))
+				{
+					if (!Dependents.TryGetValue(baseId, out var references))
+						Dependents[baseId] = references = new List<string>();
+					references.Add(id);
+				}
+			}
+			string database = WinSqliteMaintenance.FindActiveDatabase(home);
+			if (!string.IsNullOrWhiteSpace(database))
+				foreach (var edge in WinSqliteReader.ReadDeletionEdges(database)) AddEdge(edge.Id, edge.ParentThreadId);
+		}
+	}
+
+	private static List<DeletionTarget> PrepareDeletionTargets(SessionInfo root, string rootProjectPath, IEnumerable<SessionInfo> affectedSessions, DeletionGraph graph = null, DeletionHeaders headers = null)
 	{
 		if (root == null)
 		{
@@ -478,55 +741,35 @@ internal static class ConversationStorage
 		}
 		// thread/delete cascades through the native graph. Verify the complete graph
 		// against both disk and the index before allowing that call.
-		string home = CodexCatalog.ResolveCodexHome();
-		var parents = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
-		var paths = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-		var removedRollouts = new HashSet<Guid>();
-		var retainedBases = new HashSet<Guid>();
-        var historyModes = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
-		Action<string, string> addParent = (id, parentId) => {
-			if (string.IsNullOrWhiteSpace(parentId)) return;
-			if (!parents.TryGetValue(id, out var set)) parents[id] = set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-			set.Add(parentId);
-		};
-		foreach (string file in RolloutStorage.EnumerateStrict(home))
-		{
-			var metadata = TargetedThreadIndexer.ReadIdentityMetadata(file);
-			if (sessions.ContainsKey(metadata.Id))
-			{
-				if (CodexRolloutHistory.TryGetFileIds(file, out _, out var rolloutId))
-					removedRollouts.Add(rolloutId);
-			}
-			else if (Guid.TryParse(metadata.HistoryBaseRolloutId, out var baseId))
-			{
-				retainedBases.Add(baseId);
-			}
-			if (!paths.TryGetValue(metadata.Id, out var fragments)) {
-                paths[metadata.Id] = fragments = new List<string>();
-                historyModes[metadata.Id] = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            }
-            fragments.Add(file);
-            historyModes[metadata.Id].Add(metadata.HistoryMode ?? "");
-			addParent(metadata.Id, metadata.ParentThreadId);
-		}
-		string database = WinSqliteMaintenance.FindActiveDatabase(home);
-		if (!string.IsNullOrWhiteSpace(database))
-			foreach (var thread in WinSqliteReader.ReadThreads(database)) addParent(thread.Id, thread.ParentThreadId);
+		graph ??= new DeletionGraph(headers);
+		var paths = graph.Paths;
+		var historyModes = graph.Modes;
 		var closure = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { root.ThreadId };
-		bool changed;
-		do { changed = false; foreach (var pair in parents) if (pair.Value.Any(closure.Contains)) changed |= closure.Add(pair.Key); } while (changed);
+		var pending = new Queue<string>();
+		pending.Enqueue(root.ThreadId);
+		while (pending.Count > 0)
+		{
+			if (!graph.Children.TryGetValue(pending.Dequeue(), out var children)) continue;
+			foreach (var child in children)
+				if (closure.Add(child)) pending.Enqueue(child);
+		}
 		if (!closure.SetEquals(sessions.Keys)) throw new IOException("原生会话关联范围与预览不一致，未执行删除；请刷新并保留未识别记录。");
-		if (removedRollouts.Overlaps(retainedBases))
+		if (sessions.Keys.Any(id => graph.Rollouts.TryGetValue(id, out var ids) &&
+			ids.Any(rollout => graph.Dependents.TryGetValue(rollout, out var users) &&
+				users.Any(user => !sessions.ContainsKey(user)))))
 			throw new IOException(UiLanguage.IsEnglish
 				? "Another conversation still uses part of the selected history. Deletion would make that conversation incomplete."
 				: "其他对话仍在使用这段历史。删除会导致它们的内容不完整，已停止。");
+		var placeholders = new HashSet<string>(StringComparer.Ordinal);
 		foreach (var item in sessions.Values)
 		{
 			if (!paths.TryGetValue(item.ThreadId, out var actual) ||
                 !actual.Any(path => string.Equals(TextHelpers.CanonicalPath(path), TextHelpers.CanonicalPath(ResolveValidatedSessionPath(item)), StringComparison.OrdinalIgnoreCase)))
                 throw new IOException("会话身份或路径发生变化，未执行删除：" + item.ThreadId);
-            var contentPaths = actual.Where(path => !IsRepairPlaceholder(path)).ToList();
-            bool repairPair = actual.Count == 2 && contentPaths.Count == 1 &&
+            headers?.VerifyFiles(item.ThreadId, actual);
+            if (actual.Count == 1) continue;
+            foreach (string path in actual.Where(IsRepairPlaceholder)) placeholders.Add(path);
+            bool repairPair = actual.Count == 2 && actual.Count(placeholders.Contains) == 1 &&
                 actual.Select(path => TextHelpers.CanonicalPath(RolloutStorage.PlainPath(path))).Distinct(StringComparer.OrdinalIgnoreCase).Count() == 1;
             if (actual.Count > 1 && !repairPair && (!historyModes[item.ThreadId].SetEquals(new[] { CodexHistoryMode.Paginated }) ||
                 actual.Select(path => TextHelpers.CanonicalPath(RolloutStorage.PlainPath(path))).Distinct(StringComparer.OrdinalIgnoreCase).Count() != actual.Count))
@@ -535,7 +778,7 @@ internal static class ConversationStorage
 		List<SessionInfo> ordered = new List<SessionInfo> { root };
 		ordered.AddRange(sessions.Values.Where((SessionInfo item) => !string.Equals(item.ThreadId, root.ThreadId, StringComparison.OrdinalIgnoreCase)).OrderBy((SessionInfo item) => item.UpdatedDate));
 		return ordered.SelectMany(item => paths[item.ThreadId]
-            .OrderBy(path => IsRepairPlaceholder(path))
+            .OrderBy(path => placeholders.Contains(path))
             .ThenByDescending(path => string.Equals(TextHelpers.CanonicalPath(path), TextHelpers.CanonicalPath(ResolveValidatedSessionPath(item)), StringComparison.OrdinalIgnoreCase))
             .ThenBy(path => path, StringComparer.OrdinalIgnoreCase)
             .Select(path => new DeletionTarget {
@@ -561,6 +804,19 @@ internal static class ConversationStorage
     internal static List<string> PreviewDeletionFiles(SessionInfo root, IEnumerable<SessionInfo> affected)
     {
         return PrepareDeletionTargets(root, ResolveProjectPath(root, null), affected).Select(t => t.SourcePath).ToList();
+    }
+
+    internal static List<string> PreviewBatchDeletionFiles(IEnumerable<SessionInfo> roots,
+        IDictionary<SessionInfo, List<SessionInfo>> closures, DeletionHeaders headers = null)
+    {
+        if (headers != null) headers.ReviewedGraph = null;
+        var graph = new DeletionGraph(headers, preview: true);
+        var targets = roots.SelectMany(root => PrepareDeletionTargets(root, ResolveProjectPath(root, null), closures[root], graph)).ToList();
+        if (headers != null) headers.ReviewedGraph = graph;
+        if (headers != null)
+            foreach (var id in targets.Select(t => t.Session.ThreadId).Distinct(StringComparer.OrdinalIgnoreCase))
+                headers.ReviewFiles(id, graph.Paths[id]);
+        return targets.Select(t => t.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
     }
 
     private static void LinkFragmentBackups(List<StagedTrashCopy> copies)
@@ -818,7 +1074,7 @@ internal static class ConversationStorage
 		RemoveThreadVisibility(codexHome, new string[1] { threadId }, out indexRemoval, out catalogRemoval, out desktopRemoval);
 	}
 
-	private static void RemoveThreadVisibility(string codexHome, IEnumerable<string> threadIds, out ThreadIndexRemovalResult indexRemoval, out DesktopCatalogRemovalResult catalogRemoval, out DesktopThreadRemovalResult desktopRemoval)
+	private static void RemoveThreadVisibility(string codexHome, IEnumerable<string> threadIds, out ThreadIndexRemovalResult indexRemoval, out DesktopCatalogRemovalResult catalogRemoval, out DesktopThreadRemovalResult desktopRemoval, CodexAppServerThreadDeletion.Batch batch = null)
 	{
 		indexRemoval = new ThreadIndexRemovalResult();
 		catalogRemoval = new DesktopCatalogRemovalResult();
@@ -828,17 +1084,19 @@ internal static class ConversationStorage
 		{
 			return;
 		}
-		CodexDesktopProjectRegistry.EnsureImportCanWrite(codexHome);
+		CodexDesktopProjectRegistry.EnsureImportCanWrite(codexHome, batch);
 		indexRemoval = WinSqliteMaintenance.RemoveThreads(codexHome, ids);
-		catalogRemoval = WinSqliteMaintenance.RemoveDesktopCatalogThreads(codexHome, ids);
+		catalogRemoval = WinSqliteMaintenance.RemoveDesktopCatalogThreads(codexHome, ids, batch);
 		var sharedIds = catalogRemoval.OtherHostThreadIds;
-		desktopRemoval = CodexDesktopProjectRegistry.RemoveThreads(codexHome, ids.Where(id => !sharedIds.Contains(id)));
+		desktopRemoval = CodexDesktopProjectRegistry.RemoveThreads(codexHome, ids.Where(id => !sharedIds.Contains(id)), batch);
 		if (sharedIds.Count == 0)
-			CodexDesktopTaskCache.InvalidateThreads(codexHome, ids);
+			CodexDesktopTaskCache.InvalidateThreads(codexHome, ids, batch);
 	}
 
 	private sealed class DeletionTarget
 	{
+		public string ExpectedHash { get; set; }
+
 		public SessionInfo Session { get; set; }
 
 		public string SourcePath { get; set; }

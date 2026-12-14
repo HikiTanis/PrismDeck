@@ -6,14 +6,14 @@
 
 发现新版后显示版本与发布说明；用户确认“立即更新并重启”后才开始下载并展示进度。正在执行备份、导入、删除或恢复时不能安装更新；更新安装期间禁止新的会话写入操作。
 
-## 从 2.x 或 3.0 测试版升级
+## 从 2.x、3.0 测试版或 3.0.0 正式版升级
 
-- `v2.1.0` 至 `v2.2.1` 和 `v3.0.0-beta.x` 均可通过「检查更新」查找 `v3.0.0`，下载和重启需要用户确认。版本比较采用语义化版本规则，`3.0.0` 高于 `3.0.0-beta.3`。
+- `v2.1.0` 至 `v2.2.1`、`v3.0.0-beta.x` 和 `v3.0.0` 均可通过「检查更新」查找 `v3.0.1`，下载和重启需要用户确认。版本比较采用语义化版本规则，`3.0.1` 高于 `3.0.0-beta.3`。
 - 更新器只接收 GitHub 已公开的正式版，版本号由三段数字组成。预发布版本可从 GitHub Releases 单独下载。
-- 旧版更新器按仓库路径和文件名核对下载地址。为此，`v3.0.0` 沿用以下命名和来源规则。
+- 旧版更新器按仓库路径和文件名核对下载地址。为此，`v3.0.1` 沿用以下命名和来源规则。
   - 主程序名为 `conversation-manager-desktop.exe`，发布包名称为 `AI-Conversation-Manager-<version>-Windows-x64-Setup.exe` 或 `-Portable.zip`。
   - `update.json` 中的下载链接使用原仓库 `HikiTanis/ai-conversation-manager`，GitHub 自动重定向到 `HikiTanis/PrismDeck`。
-  - 从 `v3.0.0-beta.3` 起，更新器优先查询 `HikiTanis/PrismDeck`，可校验新旧两个仓库地址。若旧客户端无法读取清单或提示更新包信息无效，请手动下载对应版本。[v3.0.0 正式版](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.0)
+  - 从 `v3.0.0-beta.3` 起，更新器优先查询 `HikiTanis/PrismDeck`，可校验新旧两个仓库地址。若旧客户端无法读取清单或提示更新包信息无效，请手动下载对应版本。[v3.0.1 正式版](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.1)
 
 ## 安装版
 

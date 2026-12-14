@@ -20,7 +20,7 @@ internal static class CodexDesktopProjectRegistry
 		public string TargetPath { get; set; }
 	}
 
-	public static bool IsDesktopRunning(string codexHome)
+	public static bool IsDesktopRunning(string codexHome, CodexAppServerThreadDeletion.Batch owner = null)
 	{
 		if (!IsDefaultCodexHome(codexHome))
 		{
@@ -29,7 +29,9 @@ internal static class CodexDesktopProjectRegistry
 		Process[] processes = new[] { "ChatGPT", "Codex", "codex-cli" }.SelectMany(Process.GetProcessesByName).ToArray();
 		try
 		{
-			return processes.Any((Process process) => !process.HasExited);
+			// A batch may exclude only its own live child in the same home.
+			// All other app servers, desktop windows and CLIs still block writes.
+			return processes.Any(process => !process.HasExited && owner?.Owns(codexHome, process) != true);
 		}
 		finally
 		{
@@ -40,9 +42,9 @@ internal static class CodexDesktopProjectRegistry
 		}
 	}
 
-	public static void EnsureImportCanWrite(string codexHome)
+	public static void EnsureImportCanWrite(string codexHome, CodexAppServerThreadDeletion.Batch owner = null)
 	{
-		if (IsDesktopRunning(codexHome))
+		if (IsDesktopRunning(codexHome, owner))
 		{
 			throw new InvalidOperationException("检测到 Codex 桌面端仍在运行。请完全退出 Codex（包括所有窗口）后再执行删除、恢复或导入；否则侧边栏索引可能被正在运行的程序覆盖。");
 		}
@@ -139,7 +141,7 @@ internal static class CodexDesktopProjectRegistry
 		return result;
 	}
 
-	public static DesktopThreadRemovalResult RemoveThreads(string codexHome, IEnumerable<string> threadIds)
+	public static DesktopThreadRemovalResult RemoveThreads(string codexHome, IEnumerable<string> threadIds, CodexAppServerThreadDeletion.Batch owner = null)
 	{
 		HashSet<string> ids = new HashSet<string>((threadIds ?? Enumerable.Empty<string>()).Where((string id) => !string.IsNullOrWhiteSpace(id)), StringComparer.OrdinalIgnoreCase);
 		DesktopThreadRemovalResult result = new DesktopThreadRemovalResult
@@ -151,7 +153,7 @@ internal static class CodexDesktopProjectRegistry
 		{
 			return result;
 		}
-		EnsureImportCanWrite(codexHome);
+		EnsureImportCanWrite(codexHome, owner);
 		result.StateFileFound = true;
 		byte[] originalBytes = File.ReadAllBytes(result.StatePath);
 		Dictionary<string, object> state = DeserializeState(originalBytes, result.StatePath);

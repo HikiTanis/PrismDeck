@@ -1484,8 +1484,11 @@ b {
   margin: 0 2px 14px;
 }
 .project-list {
+  flex: 1;
   overflow: auto;
   min-height: 0;
+  min-width: 0;
+  overflow-anchor: none;
 }
 .sidebar-empty {
   color: var(--color-muted);
@@ -1615,6 +1618,8 @@ b {
 .session-list {
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  overflow-anchor: none;
   overflow: auto;
   padding: 0;
 }

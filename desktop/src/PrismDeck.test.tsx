@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { beforeEach, afterEach, expect, test, vi } from "vitest";
-import { render, screen, cleanup, within, fireEvent } from "@testing-library/react";
+import { act, render, screen, cleanup, within, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "./App";
+import { Operations } from "./Operations";
 import { demoCatalog, demoGateway } from "./demo";
 import { MiniRequestPulseBars, MiniSparkline } from "./UsageHistoryView";
 import { ModelPriceEditor } from "./ModelPriceEditor";
@@ -11,8 +12,9 @@ import {
   UNLINKED_PROJECT_KEY,
   buildUnifiedVault,
   normalizeWorkspacePath,
+  resolveTranscript,
 } from "./unifiedVault";
-import type { AgentTreeItem, Catalog, Gateway } from "./types";
+import type { AgentTreeItem, Catalog, Gateway, OperationRequest, ReadRequest } from "./types";
 
 beforeEach(() => {
   localStorage.clear();
@@ -29,6 +31,136 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+test("cockpit preview resolves the native project and physical file among repeated IDs", async () => {
+  const snapshot = await demoGateway.getTelemetry!();
+  const session = snapshot.sessions.find((s) => s.provider === "codex")!;
+  const catalog = demoCatalog("codex");
+  const original = catalog.projects[0];
+  const path = "D:\\codex\\sessions\\target.jsonl";
+  catalog.projects.push({
+    ...original, id: "native-project-id", path: "D:/other/demo",
+    sessions: [{ ...original.sessions[0], path }],
+  });
+  const requests: ReadRequest[] = [];
+  const api: Gateway = {
+    ...demoGateway,
+    getTelemetry: async () => ({
+      ...snapshot,
+      sessions: [{ ...session, sessionPath: "d:/Codex/sessions/target.jsonl", projectPath: "D:/other/demo" }],
+    }),
+    async read<T>(request: ReadRequest) {
+      requests.push(request);
+      if (request.action === "list") return catalog as T;
+      return demoGateway.read<T>(request);
+    },
+  };
+  render(<App gateway={api} initialPage="cockpit" />);
+  fireEvent.click(await screen.findByText("原文"));
+  await screen.findByText(/PrismDeck 演示预览/);
+  expect(requests).toEqual([
+    expect.objectContaining({ action: "list", provider: "codex" }),
+    expect.objectContaining({
+      action: "preview", provider: "codex", id: "main-demo",
+      projectId: "native-project-id", home: catalog.home, sessionPath: path,
+    }),
+  ]);
+});
+
+test("Antigravity search resolves the transcript to the same home and native database", async () => {
+  const id = "10000000-0000-4000-8000-000000000001";
+  const catalog = demoCatalog("antigravity");
+  catalog.home = "D:/test/antigravity";
+  const path = catalog.home + "/conversations/" + id + ".db";
+  const sessionPath = catalog.home + "/brain/" + id + "/.system_generated/logs/transcript_full.jsonl";
+  const project = catalog.projects[0];
+  project.id = "workspace:opaque";
+  project.sessions = [{ ...project.sessions[0], id, path }];
+  const requests: ReadRequest[] = [];
+  const api: Gateway = {
+    ...demoGateway,
+    getPrivacySettings: async () => ({
+      ...(await demoGateway.getPrivacySettings!()), contentIndexEnabled: true,
+    }),
+    searchConversations: async () => [{
+      provider: "antigravity", sessionId: id, sessionPath,
+      projectPath: project.path, projectTitle: project.title, title: "Indexed", snippet: "Found",
+    }],
+    async read<T>(request: ReadRequest) {
+      requests.push(request);
+      if (request.action === "list") return catalog as T;
+      return demoGateway.read<T>(request);
+    },
+  };
+  render(<App gateway={api} initialPage="search" />);
+  fireEvent.change(await screen.findByPlaceholderText(/输入关键词搜索/), { target: { value: "query" } });
+  fireEvent.click(await screen.findByText("Indexed"));
+  await screen.findByText(/PrismDeck 演示预览/);
+  expect(requests).toEqual([
+    expect.objectContaining({ action: "list", provider: "antigravity" }),
+    expect.objectContaining({
+      action: "preview", provider: "antigravity", id,
+      projectId: project.id, home: catalog.home, sessionPath: path,
+    }),
+  ]);
+  expect(resolveTranscript(catalog, "antigravity", { id, path: sessionPath.replace("D:/", "E:/") })).toBeNull();
+  expect(resolveTranscript(catalog, "dsh", { id, path })).toBeNull();
+  catalog.projects.push({ ...project, id: "ambiguous" });
+  expect(resolveTranscript(catalog, "antigravity", { id, path: sessionPath })).toBeNull();
+});
+
+test("a stale telemetry path never opens another session sharing the ID", async () => {
+  const snapshot = await demoGateway.getTelemetry!();
+  const session = snapshot.sessions.find((s) => s.provider === "codex")!;
+  const read = vi.fn(async () => demoCatalog("codex") as never);
+  render(<App gateway={{
+    ...demoGateway,
+    getTelemetry: async () => ({ ...snapshot, sessions: [{ ...session, sessionPath: "/stale/file" }] }),
+    read,
+  }} initialPage="cockpit" />);
+  fireEvent.click(await screen.findByText("原文"));
+  expect((await screen.findByRole("alert")).textContent).toContain("无法唯一定位");
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+test("closing the preview while its project is resolving prevents a late transcript read", async () => {
+  const snapshot = await demoGateway.getTelemetry!();
+  const session = snapshot.sessions.find((s) => s.provider === "codex")!;
+  let finish!: (value: Catalog) => void;
+  const pending = new Promise<Catalog>((resolve) => { finish = resolve; });
+  const read = vi.fn().mockReturnValue(pending);
+  render(<App gateway={{
+    ...demoGateway,
+    getTelemetry: async () => ({ ...snapshot, sessions: [session] }),
+    read,
+  }} initialPage="cockpit" />);
+  fireEvent.click(await screen.findByText("原文"));
+  fireEvent.click(screen.getByLabelText("关闭预览"));
+  await act(async () => finish(demoCatalog("codex")));
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+test("a delayed inspector response cannot replace a later session selection", async () => {
+  const snapshot = await demoGateway.getTelemetry!();
+  const [first, second] = snapshot.sessions;
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  const { container } = render(<App gateway={{
+    ...demoGateway,
+    getSessionTelemetry: async (provider, id) => {
+      if (provider === first.provider) await pending;
+      return demoGateway.getSessionTelemetry!(provider, id);
+    },
+  }} initialPage="cockpit" />);
+  await screen.findByRole("button", { name: new RegExp(second.title) });
+  const rows = container.querySelectorAll(".pulse-main-btn");
+  fireEvent.click(rows[0]);
+  fireEvent.click(rows[1]);
+  await screen.findByText("打开原文对话");
+  await act(async () => finish());
+  expect(container.querySelector(".inspector-head h3")?.textContent).toBe(second.title);
 });
 
 test("Cockpit shows explicit provenance, separates API estimate from quotas, and opens session tool trace -> transcript", async () => {
@@ -488,6 +620,58 @@ test("MiniRequestPulseBars derives bar heights strictly from daily requests (not
   // Day 2 has 10x more requests despite 10,000x fewer tokens -> Day 2 bar MUST be 100%, Day 1 ~12%
   expect(bars[1].style.height).toBe("100%");
   expect(bars[0].style.height).toBe("12%");
+});
+
+test("delete reviews use two independent homes, retry a failed read, and keep writes serial", async () => {
+  const requests: OperationRequest[] = [];
+  const finish: ((error?: Error) => void)[] = [];
+  const api: Gateway = {
+    ...demoGateway,
+    async operate<T>(request: OperationRequest) {
+      requests.push(request);
+      await new Promise<void>((resolve, reject) => {
+        finish.push((error) => error ? reject(error) : resolve());
+      });
+      return { token: request.provider, sessions: [], paths: [], remaining: 0 } as T;
+    },
+  };
+  const refresh = vi.fn();
+  const groups = (["codex", "dsh", "antigravity", "opencode"] as const).map((provider, i) => ({
+    provider, ids: [provider], sessions: [],
+    home: ["D:\\Storage\\Shared", "d:/storage/SHARED/", "D:/ag", "D:/opencode"][i],
+  }));
+  render(
+    <Operations gateway={api} provider="codex" home="" lang="zh" demo={false} page="manage"
+      catalog={null} command={{ action: "delete", ids: [], groups }}
+      clearCommand={vi.fn()} onRefresh={refresh} onBusy={vi.fn()} onFocusSession={vi.fn()} />,
+  );
+  const dialog = within(screen.getByRole("dialog", { name: "逐来源删除确认" }));
+  const review = dialog.getByRole("button", { name: "逐组核对全部范围" });
+  const execute = dialog.getByRole("button", { name: "按组确认移入回收站" }) as HTMLButtonElement;
+  fireEvent.click(review);
+  const planned = () => requests.filter((r) => r.action === "planDelete").map((r) => r.provider);
+  const deleted = () => requests.filter((r) => r.action === "delete").map((r) => r.token);
+  expect(planned()).toEqual(["codex", "antigravity"]);
+  await act(async () => finish[1](new Error("AG review failed")));
+  expect(planned()).toEqual(["codex", "antigravity", "opencode"]);
+  await act(async () => finish[2]());
+  expect(planned()).not.toContain("dsh"); // Shares Codex's home, even with different casing.
+  await act(async () => finish[0]());
+  expect(planned().at(-1)).toBe("dsh");
+  await act(async () => finish[3]());
+  expect(dialog.getByText(/AG review failed/)).toBeTruthy();
+  expect(execute.disabled).toBe(true);
+  fireEvent.click(review);
+  expect(planned()).toEqual(["codex", "antigravity", "opencode", "dsh", "antigravity"]);
+  await act(async () => finish[4]());
+  expect(refresh).not.toHaveBeenCalled();
+  expect(deleted()).toEqual([]);
+  fireEvent.click(execute);
+  for (let i = 0; i < groups.length; i++) {
+    expect(deleted()).toEqual(groups.slice(0, i + 1).map((g) => g.provider));
+    await act(async () => finish[5 + i]());
+  }
+  expect(refresh).toHaveBeenCalledWith(groups.map((g) => g.provider));
 });
 
 test("Cross-source delete reviews each source separately, preserves shared project folders, and retries failed group only", async () => {

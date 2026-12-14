@@ -1,17 +1,19 @@
 # PrismDeck（棱镜台）· 原 AI Conversation Manager
 
-> **PrismDeck `v3.0.0` 正式版** 支持在 Windows 上查看六个 AI 编程助手的实时速度、估算 API 等效费用，并按项目管理本机对话。
+> **PrismDeck `v3.0.1` 正式版** 支持在 Windows 上查看六个 AI 编程助手的实时速度、估算 API 等效费用，并按项目管理本机对话。
 
 PrismDeck 在本机统一聚合 **Codex、Google Antigravity、DeepSeek Harness (DSH)、OpenCode、Claude Code、Gemini CLI** 六大 AI 编程助手的实时输出速度、Token 用量与费用估算、订阅额度、全文搜索与安全备份/恢复工作流。所有数据留在本地，**不读取任何登录 Cookie、OAuth Token 或 API Key**，也支持一键彻底离线（Air-Gap）。
 
-[English](README.en.md) · [下载 Windows x64 正式版](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.0) · [v3.0.0 发布说明](docs/releases/v3.0.0.md) · [从旧版升级](docs/UPDATES.md)
+[English](README.en.md) · [下载 Windows x64 正式版](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.1) · [v3.0.1 发布说明](docs/releases/v3.0.1.md) · [从旧版升级](docs/UPDATES.md)
 
 ---
+
+**3.0.1 更新**　按来源刷新对话列表，长对话分段加载。Codex 列表会预热本地索引，批量删除共用一个后台进程。执行前仍独立核验原文件和子代理关系，删除后在后台复查受影响的来源。
 
 ## 核心亮点
 
 - **全六源实时测速与液态玻璃悬浮组件**：同时监听六大 Harness 本地会话流与可选 OpenCode SSE（`127.0.0.1:4096`，支持多并发会话合并），以低延迟呈现实时速度（`tok/s`）、活跃 Agent 列表与推理档位；提供**悬浮球（Orb HUD）**、**托盘速览浮窗**（与悬浮球智能互斥，互不遮挡，原生平滑拖拽）与**Windows 任务栏时钟旁停靠组件**。
-- **用量和费用**　新增 **GPT-6.3 Astra** 的 API 等效费用估算，按单次请求的含缓存输入量选择价格档位。PrismDeck 根据本地记录中的新增输入、缓存读取、缓存写入和输出计算费用。除内置的 Agent Speed、CC Switch 和 `models.dev` 离线价格表外，也可自定义模型参考价。界面和 CSV 标明未定价请求，费用显示为估算值（`≈`）或已定价部分的下限（`≥`）。订阅额度来自 Codex 本地 `5h / 7d` 窗口或可选的 Claude Code statusline JSON，实际扣费以服务商账单为准。[内置价格表与来源](desktop/src-tauri/pricing/prices.json)
+- **用量和费用**　支持 **GPT-6.3 Astra** 的 API 等效费用估算，按单次请求的含缓存输入量选择价格档位。PrismDeck 根据本地记录中的新增输入、缓存读取、缓存写入和输出计算费用。除内置的 Agent Speed、CC Switch 和 `models.dev` 离线价格表外，也可自定义模型参考价。界面和 CSV 标明未定价请求，费用显示为估算值（`≈`）或已定价部分的下限（`≥`）。订阅额度来自 Codex 本地 `5h / 7d` 窗口或可选的 Claude Code statusline JSON，实际扣费以服务商账单为准。[内置价格表与来源](desktop/src-tauri/pricing/prices.json)
 - **全六源统一对话金库与完整读写管理**：默认按工作区路径跨软件聚合同一项目的散落会话（支持切换「按时间线」并记忆偏好，同名目录显示路径尾段），支持跨来源/跨筛选保留勾选、分来源成包备份、可选「包含子代理后代」整树导出、逐来源删除预览与失败组单独重试。
 - **跨来源共享项目目录防误删保护**：申请删除 Codex / Antigravity / DSH 关联项目目录时，宿主会自动核查其余全部 5 个来源（含 Antigravity 多根工作区与 Windows 操作系统级文件身份 / Unicode 大小写折叠，同时保留 NTFS 区分大小写目录语义）；只要其他来源仍有引用或索引不完整即直接拦截。
 - **本地 SQLite FTS5 全六源全文检索**：按需开启的本地 FTS5 索引（`Ctrl+K`），单条消息索引与原生阅读器上限提升至 2,000,000 字符，完整渲染 Claude Code `tool_result` 与思考/工具折叠卡片，支持一键复制 Markdown。
@@ -19,7 +21,7 @@ PrismDeck 在本机统一聚合 **Codex、Google Antigravity、DeepSeek Harness 
 
 ---
 
-## 6 大 Harness 支持矩阵（`v3.0.0`）
+## 6 大 Harness 支持矩阵（`v3.0.1`）
 
 | Harness | 实时测速 | 用量历史 & FTS5 搜索 | 对话备份 / 原 ID 导入 | 项目文件整包备份 | 回收站 / 还原 / 彻底清除 | 归档与特殊能力 |
 | --- | :---: | :---: | :---: | :---: | :---: | --- |
@@ -36,12 +38,12 @@ PrismDeck 在本机统一聚合 **Codex、Google Antigravity、DeepSeek Harness 
 
 ## 下载与安装（Windows x64）
 
-首次使用可下载 Windows x64 安装包或便携包。已使用 `v2.1.0` 至 `v2.2.1` 或 `v3.0.0-beta.x` 的用户，可在应用中点击「检查更新」，确认后再下载并重启。[正式版下载](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.0) · [升级说明](docs/UPDATES.md)
+首次使用可下载 Windows x64 安装包或便携包。已使用 `v2.1.0` 至 `v2.2.1` 、`v3.0.0-beta.x` 或 `v3.0.0` 的用户，可在应用中点击「检查更新」，确认后再下载并重启。[正式版下载](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.1) · [升级说明](docs/UPDATES.md)
 
 | 文件 | 说明 |
 | --- | --- |
-| `AI-Conversation-Manager-3.0.0-Windows-x64-Setup.exe` | 当前用户安装包，支持中英文安装向导，安装后显示为 **PrismDeck** |
-| `AI-Conversation-Manager-3.0.0-Windows-x64-Portable.zip` | 免安装便携版，完整解压后运行 `Start.cmd` 或 `conversation-manager-desktop.exe`（保留同级 `engine/`） |
+| `AI-Conversation-Manager-3.0.1-Windows-x64-Setup.exe` | 当前用户安装包，支持中英文安装向导，安装后显示为 **PrismDeck** |
+| `AI-Conversation-Manager-3.0.1-Windows-x64-Portable.zip` | 免安装便携版，完整解压后运行 `Start.cmd` 或 `conversation-manager-desktop.exe`（保留同级 `engine/`） |
 | `SHA256SUMS.txt` | 官方 SHA-256 校验和清单 |
 | `update.json` | 正式版更新清单，包含安装包和便携包的下载地址、文件大小与 SHA-256 |
 
@@ -55,7 +57,7 @@ PrismDeck 在本机统一聚合 **Codex、Google Antigravity、DeepSeek Harness 
 - **校验提示**：当前 Windows 可执行文件**未进行 Authenticode 代码签名**，首次运行可能出现 SmartScreen 提示。请在运行前与 `SHA256SUMS.txt` 核对哈希：
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.0-Windows-x64-Portable.zip
+Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.1-Windows-x64-Portable.zip
 ```
 
 ---
@@ -83,7 +85,7 @@ Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.0-Windows-x64-Porta
 | 软件内更新与双仓库校验机制 | [docs/UPDATES.md](docs/UPDATES.md) | [docs/UPDATES.en.md](docs/UPDATES.en.md) |
 | 桌面开发与测试命令 | [desktop/README.md](desktop/README.md) | [desktop/README.en.md](desktop/README.en.md) |
 | 维护者发布清单 | [docs/RELEASING.zh-CN.md](docs/RELEASING.zh-CN.md) | [docs/RELEASING.md](docs/RELEASING.md) |
-| 更新日志与版本说明 | [CHANGELOG.md](CHANGELOG.md) · [v3.0.0](docs/releases/v3.0.0.md) | [CHANGELOG.md](CHANGELOG.md) · [v3.0.0](docs/releases/v3.0.0.md) |
+| 更新日志与版本说明 | [CHANGELOG.md](CHANGELOG.md) · [v3.0.1](docs/releases/v3.0.1.md) | [CHANGELOG.md](CHANGELOG.md) · [v3.0.1](docs/releases/v3.0.1.md) |
 | 社区与安全策略 | [.github/SECURITY.md](.github/SECURITY.md) · [.github/SUPPORT.md](.github/SUPPORT.md) · [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) | [LICENSE](LICENSE) · [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
 
 ---
@@ -97,4 +99,4 @@ Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.0-Windows-x64-Porta
 .\scripts\package.ps1 -SkipUiTests
 ```
 
-打包产物与校验和输出至 `release/v3.0.0/`。日常快速开发与分模块测试命令见 [桌面开发说明](desktop/README.md)。
+打包产物与校验和输出至 `release/v3.0.1/`。日常快速开发与分模块测试命令见 [桌面开发说明](desktop/README.md)。

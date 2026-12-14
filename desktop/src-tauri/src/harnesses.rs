@@ -540,6 +540,231 @@ fn read_opencode_catalog(home: &Path) -> Result<NativeCatalog, String> {
     })
 }
 
+// Claude may reuse a parent sessionId for several physical agent logs. Keep
+// the same identity in the vault, search, live monitor and usage reports.
+pub(crate) fn claude_identity(
+    path: &Path, raw_id: &str, sidechain: bool, parent: Option<String>,
+) -> (String, Option<String>) {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let raw = if raw_id.is_empty() { stem.as_ref() } else { raw_id };
+    if !sidechain && !path.parent().is_some_and(|dir| dir.ends_with("subagents")) {
+        return (raw.to_owned(), None);
+    }
+    if !stem.is_empty() && raw != stem {
+        (format!("{raw}::subagent::{stem}"), Some(raw.to_owned()))
+    } else {
+        (raw.to_owned(), parent)
+    }
+}
+
+// Only metadata derived from the exact parsed bytes belongs here. File names,
+// project mappings, timestamps from metadata and Claude parent paths are
+// resolved afresh on every catalog scan. No messages or hashes go to disk.
+#[derive(Clone, Default)]
+struct CatalogHeader {
+    raw_id: Option<String>,
+    title: String,
+    updated: Option<String>,
+    cwd: String,
+    sidechain: bool,
+    parent: Option<String>,
+}
+
+#[derive(Default)]
+struct HeaderCache {
+    entries: HashMap<[u8; 32], CatalogHeader>,
+    order: VecDeque<[u8; 32]>,
+}
+
+fn cached_header(
+    format: u8,
+    bytes: &[u8],
+    parse: impl FnOnce() -> Result<CatalogHeader, String>,
+) -> Result<CatalogHeader, String> {
+    use sha2::{Digest, Sha256};
+    static CACHE: OnceLock<Mutex<HeaderCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let key: [u8; 32] = Sha256::new().chain_update([format]).chain_update(bytes).finalize().into();
+    if let Some(hit) = cache.lock().ok().and_then(|c| c.entries.get(&key).cloned()) {
+        return Ok(hit);
+    }
+    let header = parse()?;
+    let size = header.title.len() + header.cwd.len()
+        + [&header.raw_id, &header.parent, &header.updated].iter().filter_map(|s| s.as_deref()).map(str::len).sum::<usize>();
+    if size <= 2048 {
+        if let Ok(mut cache) = cache.lock() {
+            if !cache.entries.contains_key(&key) {
+                if cache.order.len() >= 2048 {
+                    if let Some(old) = cache.order.pop_front() {
+                        cache.entries.remove(&old);
+                    }
+                }
+                cache.order.push_back(key);
+                cache.entries.insert(key, header.clone());
+            }
+        }
+    }
+    Ok(header)
+}
+
+fn parse_claude_header(reader: impl BufRead) -> CatalogHeader {
+    let mut raw_session_id = None;
+    let mut cwd = String::new();
+    let mut title = String::new();
+    let mut updated = String::new();
+    let mut is_sidechain = false;
+    let mut parent_uuid = None;
+    for line in reader.lines().take(120).flatten() {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(sid) = v.get("sessionId").and_then(|s| s.as_str()) {
+            if !sid.is_empty() {
+                raw_session_id = Some(sid.to_string());
+            }
+        }
+        if cwd.is_empty() {
+            if let Some(c) = v.get("cwd").and_then(|s| s.as_str()) {
+                cwd = c.to_string();
+            }
+        }
+        if v.get("isSidechain").and_then(|b| b.as_bool()) == Some(true) {
+            is_sidechain = true;
+        }
+        if parent_uuid.is_none() {
+            if let Some(pid) = v.get("parentUuid").and_then(|s| s.as_str()) {
+                if !pid.is_empty() {
+                    parent_uuid = Some(pid.to_string());
+                }
+            }
+        }
+        if let Some(ts) = v.get("timestamp").and_then(|s| s.as_str()) {
+            updated = format_iso_short(ts);
+        }
+        if title.is_empty() && v.get("type").and_then(|s| s.as_str()) == Some("user") {
+            if let Some(content) = v.pointer("/message/content") {
+                let text = extract_text_from_value(content);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    title = trimmed.chars().take(80).collect();
+                }
+            }
+        }
+    }
+    CatalogHeader {
+        raw_id: raw_session_id,
+        title,
+        updated: Some(updated),
+        cwd,
+        sidechain: is_sidechain,
+        parent: parent_uuid,
+    }
+}
+
+// Bound temporary memory even when a single tool output is huge. The fallback
+// replays the buffered prefix and reads the remainder from the same open file.
+const HEADER_LIMIT: u64 = 4 * 1024 * 1024;
+fn claude_header(file: fs::File) -> Result<CatalogHeader, String> {
+    use std::io::Read;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut prefix = Vec::new();
+    let mut limited = (&mut reader).take(HEADER_LIMIT + 1);
+    for _ in 0..120 {
+        if limited.read_until(b'\n', &mut prefix).map_err(|e| e.to_string())? == 0 {
+            break;
+        }
+    }
+    if prefix.len() as u64 > HEADER_LIMIT {
+        return Ok(parse_claude_header(prefix.as_slice().chain(reader)));
+    }
+    cached_header(1, &prefix, || Ok(parse_claude_header(prefix.as_slice())))
+}
+
+fn gemini_header(path: &Path, size: u64) -> Result<CatalogHeader, String> {
+    use std::io::Read;
+    let parse = |val: Value| CatalogHeader {
+        raw_id: val["sessionId"].as_str().map(str::to_owned),
+        title: val["messages"].as_array().into_iter().flatten()
+            .find(|m| m.get("type").and_then(Value::as_str) == Some("user"))
+            .map(|m| extract_text_from_value(&m["content"]))
+            .map(|s| s.trim().chars().take(80).collect())
+            .unwrap_or_default(),
+        updated: val.get("lastUpdated").or_else(|| val.get("startTime"))
+            .and_then(Value::as_str).map(format_iso_short),
+        ..CatalogHeader::default()
+    };
+    if size > HEADER_LIMIT {
+        return crate::telemetry::gemini_document(path).map(parse);
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    fs::File::open(path).map_err(|e| e.to_string())?
+        .take(HEADER_LIMIT + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > HEADER_LIMIT {
+        return crate::telemetry::gemini_document(path).map(parse);
+    }
+    if path.extension().is_some_and(|ext| ext == "jsonl") {
+        cached_header(2, &bytes, || crate::telemetry::gemini_jsonl_document(bytes.as_slice()).map(parse))
+    } else {
+        cached_header(3, &bytes, || serde_json::from_slice(&bytes).map(parse).map_err(|e| e.to_string()))
+    }
+}
+
+// Keep directory order when publishing results. Independent small headers may
+// be read concurrently, but only one worker parses a large document at a time.
+fn catalog_headers(
+    root: &Path,
+    claude: bool,
+) -> Vec<(PathBuf, fs::Metadata, Result<CatalogHeader, String>)> {
+    let mut files: Vec<_> = WalkDir::new(root)
+        .max_depth(if claude { 4 } else { 3 })
+        .into_iter()
+        .flatten()
+        .map(|e| e.into_path())
+        .filter(|p| {
+            let ext = p.extension().and_then(|e| e.to_str());
+            if claude {
+                ext == Some("jsonl")
+            } else {
+                matches!(ext, Some("json" | "jsonl"))
+                    && p.parent().is_some_and(|d| d.ends_with("chats"))
+            }
+        })
+        .map(|p| (p, None))
+        .collect();
+    let large = Mutex::new(());
+    let read = |p: &Path| {
+        let meta = fs::metadata(p).ok().filter(fs::Metadata::is_file)?;
+        let _guard = (meta.len() > HEADER_LIMIT).then(|| large.lock().unwrap_or_else(|e| e.into_inner()));
+        let header = if claude {
+            claude_header(fs::File::open(p).ok()?)
+        } else {
+            gemini_header(p, meta.len())
+        };
+        Some((meta, header))
+    };
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(4);
+    if files.len() < 16 || workers == 1 {
+        for (path, result) in &mut files {
+            *result = read(path);
+        }
+    } else {
+        let chunk_size = files.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            for chunk in files.chunks_mut(chunk_size) {
+                scope.spawn(|| {
+                    for (path, result) in chunk {
+                        *result = read(path);
+                    }
+                });
+            }
+        });
+    }
+    files.into_iter().filter_map(|(path, result)| {
+        let (meta, header) = result?;
+        Some((path, meta, header))
+    }).collect()
+}
+
 fn read_claude_code_catalog(home: &Path) -> Result<NativeCatalog, String> {
     let projects_root = home.join("projects");
     let mut warnings = Vec::new();
@@ -554,94 +779,16 @@ fn read_claude_code_catalog(home: &Path) -> Result<NativeCatalog, String> {
         });
     }
 
-    for entry in WalkDir::new(&projects_root)
-        .max_depth(4)
-        .into_iter()
-        .flatten()
-    {
-        let p = entry.path();
-        if !p.is_file() || p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-            continue;
-        }
-        let Ok(meta) = fs::metadata(p) else { continue };
-        let Ok(file) = fs::File::open(p) else { continue };
-        let reader = BufReader::new(file);
-
-        let file_stem = p
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let mut raw_session_id = file_stem.clone();
-        let mut cwd = String::new();
-        let mut title = String::new();
-        let mut updated = String::new();
-        let in_subagents_dir = p
-            .parent()
-            .and_then(|d| d.file_name())
-            .and_then(|n| n.to_str())
-            == Some("subagents");
-        let mut is_sidechain = in_subagents_dir;
-        let mut parent_uuid: Option<String> = None;
-
-        for line in reader.lines().take(120).flatten() {
-            let Ok(v) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if let Some(sid) = v.get("sessionId").and_then(|s| s.as_str()) {
-                if !sid.is_empty() {
-                    raw_session_id = sid.to_string();
-                }
-            }
-            if cwd.is_empty() {
-                if let Some(c) = v.get("cwd").and_then(|s| s.as_str()) {
-                    cwd = c.to_string();
-                }
-            }
-            if v.get("isSidechain").and_then(|b| b.as_bool()) == Some(true) {
-                is_sidechain = true;
-            }
-            if parent_uuid.is_none() {
-                if let Some(pid) = v.get("parentUuid").and_then(|s| s.as_str()) {
-                    if !pid.is_empty() {
-                        parent_uuid = Some(pid.to_string());
-                    }
-                }
-            }
-            if let Some(ts) = v.get("timestamp").and_then(|s| s.as_str()) {
-                updated = format_iso_short(ts);
-            }
-            if title.is_empty() && v.get("type").and_then(|s| s.as_str()) == Some("user") {
-                if let Some(content) = v.pointer("/message/content") {
-                    let text = extract_text_from_value(content);
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        title = trimmed.chars().take(80).collect();
-                    }
-                }
-            }
-        }
-
-        // Prevent main/subagent ID collisions when Claude Code subagents inherit their parent's sessionId.
-        let (session_id, parent_id) = if is_sidechain {
-            let pid = if !raw_session_id.is_empty() && raw_session_id != file_stem {
-                Some(raw_session_id.clone())
-            } else {
-                parent_uuid
-            };
-            let canonical = if !raw_session_id.is_empty()
-                && !file_stem.is_empty()
-                && raw_session_id != file_stem
-            {
-                format!("{raw_session_id}::subagent::{file_stem}")
-            } else if !file_stem.is_empty() {
-                file_stem.clone()
-            } else {
-                raw_session_id.clone()
-            };
-            (canonical, pid)
-        } else {
-            (raw_session_id, None)
-        };
+    for (path, meta, header) in catalog_headers(&projects_root, true) {
+        let p = path.as_path();
+        let Ok(header) = header else { continue };
+        let raw_session_id = header.raw_id.unwrap_or_default();
+        let cwd = header.cwd;
+        let title = header.title;
+        let mut updated = header.updated.unwrap_or_default();
+        let is_sidechain = header.sidechain || p.parent().is_some_and(|d| d.ends_with("subagents"));
+        let parent_uuid = header.parent;
+        let (session_id, parent_id) = claude_identity(p, &raw_session_id, is_sidechain, parent_uuid);
 
         if updated.is_empty() {
             if let Ok(mtime) = meta.modified() {
@@ -703,25 +850,13 @@ fn read_gemini_cli_catalog(home: &Path) -> Result<NativeCatalog, String> {
         Err(e) => { warnings.push(e); Default::default() }
     };
 
-    for entry in WalkDir::new(home).max_depth(3).into_iter().flatten() {
-        let p = entry.path();
-        if !p.is_file()
-            || !matches!(p.extension().and_then(|e| e.to_str()), Some("json" | "jsonl"))
-        {
-            continue;
-        }
-        if p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()) != Some("chats") {
-            continue;
-        }
-        let Ok(meta) = fs::metadata(p) else { continue };
-        let Ok(val) = crate::telemetry::gemini_document(p) else {
+    for (path, meta, header) in catalog_headers(home, false) {
+        let p = path.as_path();
+        let Ok(header) = header else {
             warnings.push(format!("无法解析 Gemini CLI 会话: {}", p.display()));
             continue;
         };
-        let session_id = val
-            .get("sessionId")
-            .and_then(|s| s.as_str())
-            .map(String::from)
+        let session_id = header.raw_id
             .unwrap_or_else(|| {
                 p.file_stem()
                     .map(|s| s.to_string_lossy().to_string())
@@ -738,23 +873,8 @@ fn read_gemini_cli_catalog(home: &Path) -> Result<NativeCatalog, String> {
             Ok(None) => String::new(),
             Err(e) => { if !warnings.contains(&e) { warnings.push(e); } String::new() }
         };
-        let messages = val
-            .get("messages")
-            .and_then(|m| m.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let title = messages
-            .iter()
-            .find(|m| m.get("type").and_then(|t| t.as_str()) == Some("user"))
-            .map(|m| extract_text_from_value(m.get("content").unwrap_or(&Value::Null)))
-            .map(|s| s.trim().chars().take(80).collect::<String>())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| session_id.clone());
-        let updated = val
-            .get("lastUpdated")
-            .or_else(|| val.get("startTime"))
-            .and_then(|s| s.as_str())
-            .map(format_iso_short)
+        let title = if header.title.is_empty() { session_id.clone() } else { header.title };
+        let updated = header.updated
             .unwrap_or_else(|| {
                 meta.modified()
                     .ok()
@@ -1362,35 +1482,49 @@ fn read_native_messages_with_cap(
 
 fn build_navigation(all_messages: &[NativeMessage]) -> Vec<NativeNavItem> {
     let mut navigation = Vec::new();
-    let mut user_num = 0usize;
-    for (idx, msg) in all_messages.iter().enumerate() {
+    // Consecutive user prompts share the next visible answer. Walk backwards
+    // so a long unanswered tail does not rescan the rest of the conversation.
+    let mut answer = String::new();
+    for (idx, msg) in all_messages.iter().enumerate().rev() {
+        if msg.role == "assistant" && !msg.text.trim().is_empty() {
+            answer = msg.text.chars().take(240).collect();
+        }
         if msg.role == "user" {
-            user_num += 1;
-            let answer = all_messages
-                .iter()
-                .skip(idx + 1)
-                .find(|m| m.role == "assistant" && !m.text.trim().is_empty())
-                .map(|m| m.text.chars().take(240).collect::<String>())
-                .unwrap_or_default();
             navigation.push(NativeNavItem {
                 index: idx,
-                number: user_num,
+                number: 0,
                 question: msg.text.chars().take(160).collect(),
-                answer,
+                answer: answer.clone(),
             });
         }
+    }
+    navigation.reverse();
+    for (i, item) in navigation.iter_mut().enumerate() {
+        item.number = i + 1;
     }
     navigation
 }
 
 /// Native Rust preview reader with bounded, file-mtime-invalidated page cache so long
 /// conversations never re-parse on every page turn while always reflecting disk edits immediately.
+#[cfg(test)]
 pub fn read_native_preview(
     provider: &str,
     home_override: Option<&str>,
     session_id: &str,
     session_path: Option<&str>,
     offset: usize,
+) -> Result<NativePreview, String> {
+    read_native_preview_page(provider, home_override, session_id, session_path, offset, false)
+}
+
+pub fn read_native_preview_page(
+    provider: &str,
+    home_override: Option<&str>,
+    session_id: &str,
+    session_path: Option<&str>,
+    offset: usize,
+    omit_navigation: bool,
 ) -> Result<NativePreview, String> {
     let home = home_override
         .filter(|s| !s.trim().is_empty())
@@ -1438,12 +1572,16 @@ pub fn read_native_preview(
         )?);
         let nav = Arc::new(build_navigation(&msgs));
         let rev_hash = hash_preview_messages(&msgs);
-        if file_stamp.is_some() {
+        if file_stamp.is_some()
+            && preview_stamps(provider, &cache_key.home, session_path) == (file_stamp, wal_stamp)
+        {
             if let Ok(mut q) = PREVIEW_CACHE
                 .get_or_init(|| Mutex::new(VecDeque::new()))
                 .lock()
             {
-                q.retain(|e| e.key != cache_key);
+                // Drop earlier revisions of the same conversation immediately.
+                q.retain(|e| e.key.provider != provider || e.key.home != cache_key.home
+                    || e.key.session_id != session_id || e.key.session_path != cache_key.session_path);
                 if q.len() >= 4 {
                     q.pop_back();
                 }
@@ -1471,7 +1609,7 @@ pub fn read_native_preview(
 
     Ok(NativePreview {
         revision: format!("{provider}:{session_id}:{total}:{revision_hash}"),
-        navigation: (*navigation).clone(),
+        navigation: if omit_navigation && offset > 0 { Vec::new() } else { (*navigation).clone() },
         messages: slice,
         total,
         next_offset,
@@ -1480,11 +1618,12 @@ pub fn read_native_preview(
 }
 
 fn cap_message(text: String, max_chars: usize) -> (String, bool) {
-    if text.chars().count() > max_chars {
-        (text.chars().take(max_chars).collect(), true)
-    } else {
-        (text, false)
+    if text.len() > max_chars {
+        if let Some((end, _)) = text.char_indices().nth(max_chars) {
+            return (text[..end].to_owned(), true);
+        }
     }
+    (text, false)
 }
 
 fn load_dsh_messages(home: &Path, session_id: &str, session_path: Option<&str>, max_chars: usize) -> Result<Vec<NativeMessage>, String> {
@@ -1517,24 +1656,46 @@ fn load_dsh_messages(home: &Path, session_id: &str, session_path: Option<&str>, 
     Ok(messages)
 }
 
-fn load_opencode_messages(home: &Path, session_id: &str, max_chars: usize) -> Result<Vec<NativeMessage>, String> {
-    let db_path = home.join("opencode.db");
-    let snap = open_sqlite_readonly_snapshot(&db_path)?;
-
+// Tool results can be megabytes each. Only keep the fields consumed by the
+// preview or telemetry instead of buffering every raw output in the session.
+pub(crate) fn opencode_parts(conn: &Connection, session_id: &str, telemetry: bool) -> HashMap<String, Vec<Value>> {
     let mut parts_by_msg: HashMap<String, Vec<Value>> = HashMap::new();
-    if let Ok(mut stmt) = snap.conn.prepare(
+    if let Ok(mut stmt) = conn.prepare_cached(
         "SELECT message_id, data FROM part WHERE session_id = ?1 ORDER BY time_created ASC",
     ) {
         if let Ok(rows) = stmt.query_map([session_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((r.get::<_, String>(0)?, serde_json::from_str::<Value>(r.get_ref(1)?.as_str()?).ok()))
         }) {
-            for (msg_id, raw) in rows.flatten() {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    parts_by_msg.entry(msg_id).or_default().push(v);
+            for (msg_id, part) in rows.flatten() {
+                let Some(Value::Object(mut part)) = part else { continue };
+                match part.get("type").and_then(Value::as_str) {
+                    Some("text") if telemetry => {
+                        if !part.get("text").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
+                            continue;
+                        }
+                        part.retain(|k, _| k == "type");
+                    }
+                    Some("text" | "reasoning") if !telemetry => part.retain(|k, _| k == "type" || k == "text"),
+                    Some("tool") => {
+                        part.retain(|k, _| matches!(k.as_str(), "type" | "tool" | "state"));
+                        if let Some(Value::Object(state)) = part.get_mut("state") {
+                            state.retain(|k, _| matches!(k.as_str(), "time" | "status")
+                                || (telemetry && matches!(k.as_str(), "title" | "input")));
+                        }
+                    }
+                    _ => continue,
                 }
+                parts_by_msg.entry(msg_id).or_default().push(Value::Object(part));
             }
         }
     }
+    parts_by_msg
+}
+
+fn load_opencode_messages(home: &Path, session_id: &str, max_chars: usize) -> Result<Vec<NativeMessage>, String> {
+    let db_path = home.join("opencode.db");
+    let snap = open_sqlite_readonly_snapshot(&db_path)?;
+    let mut parts_by_msg = opencode_parts(&snap.conn, session_id, false);
 
     let mut stmt = snap
         .conn
@@ -1568,7 +1729,7 @@ fn load_opencode_messages(home: &Path, session_id: &str, max_chars: usize) -> Re
         let mut thinking_parts = Vec::new();
         let mut tool_calls = Vec::new();
 
-        if let Some(parts) = parts_by_msg.get(&msg_id) {
+        if let Some(parts) = parts_by_msg.remove(&msg_id) {
             for p in parts {
                 match p.get("type").and_then(|s| s.as_str()).unwrap_or("") {
                     "text" => {
@@ -1979,6 +2140,9 @@ fn load_codex_messages(
     let file = crate::codex_log::open(&path).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for line in BufReader::new(file).lines().flatten() {
+        if !line.contains("\\u") && (!line.contains("response_item") || !line.contains("message")) {
+            continue;
+        }
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -2038,6 +2202,46 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn navigation_preserves_next_visible_answer_and_unicode_boundaries() {
+        let rows: Vec<_> = [("user", "甲"), ("user", "乙"), ("assistant", " "),
+            ("notice", "notice"), ("assistant", "答"), ("assistant", "other"), ("user", "尾")]
+            .into_iter().map(|(role, text)| NativeMessage {
+                role: role.into(), text: text.into(), time: String::new(), truncated: false,
+                model: None, thinking: None, tool_calls: None,
+            }).collect();
+        let nav = build_navigation(&rows);
+        assert_eq!(nav.iter().map(|n| (n.index, n.number, n.answer.as_str())).collect::<Vec<_>>(),
+            [(0, 1, "答"), (1, 2, "答"), (6, 3, "")]);
+        assert_eq!(cap_message("甲💬乙".into(), 2), ("甲💬".into(), true));
+        assert_eq!(cap_message("甲💬".into(), 2), ("甲💬".into(), false));
+    }
+
+    #[test]
+    fn opencode_keeps_only_visible_or_billable_part_fields() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(r#"
+            CREATE TABLE part(session_id TEXT, message_id TEXT, time_created INTEGER, data TEXT);
+            INSERT INTO part VALUES
+            ('s','m',0,'{"type":"text","text":"visible"}'),
+            ('s','m',1,'{"type":"reasoning","text":"thought"}'),
+            ('s','m',2,'{"type":"tool","tool":"read","state":{"status":"error","time":{"start":2,"end":5},"input":{"a":1},"output":"huge"}}'),
+            ('s','m',3,'{"type":"text","text":"  "}'),
+            ('s','m',4,'not json');
+        "#).unwrap();
+        let preview = opencode_parts(&conn, "s", false);
+        assert_eq!(preview["m"][0]["text"], "visible");
+        assert_eq!(preview["m"][1]["text"], "thought");
+        assert_eq!(preview["m"][2]["state"]["time"]["end"], 5);
+        assert!(preview["m"][2]["state"].get("input").is_none());
+        let metrics = opencode_parts(&conn, "s", true);
+        assert_eq!(metrics["m"].len(), 2);
+        assert!(metrics["m"][0].get("text").is_none());
+        assert_eq!(metrics["m"][1]["state"]["input"]["a"], 1);
+        assert_eq!(metrics["m"][1]["state"]["status"], "error");
+        assert!(metrics["m"][1]["state"].get("output").is_none());
+    }
+
+    #[test]
     fn preview_paging_cache_serves_pages_and_invalidates_on_disk_append() {
         let root = std::env::temp_dir().join(format!(
             "prism-preview-cache-{}-{}",
@@ -2072,6 +2276,12 @@ mod tests {
         assert_eq!(p2.total, 25);
         assert_eq!(p2.messages.len(), 5);
         assert!(!p2.has_more);
+        let compact = read_native_preview_page(
+            "claude-code", Some(&home_str), "long-sess", Some(&path_str), 20, true
+        ).unwrap();
+        assert!(compact.navigation.is_empty());
+        assert_eq!(compact.revision, p2.revision);
+        assert_eq!(compact.messages[0].text, p2.messages[0].text);
 
         // Appending a 26th message changes file size/stamp -> cache immediately invalidates!
         {

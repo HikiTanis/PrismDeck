@@ -22,155 +22,200 @@ internal static class CodexAppServerThreadDeletion
 {
 	private const int TimeoutMilliseconds = 45000;
 
-	private static readonly object VersionCacheGate = new object();
-
-	private static readonly Dictionary<string, Version> VersionCache = new Dictionary<string, Version>(StringComparer.OrdinalIgnoreCase);
-
 	internal static Func<string, string, OfficialThreadDeletionResult> TestOverride { get; set; }
 
 	internal static Func<string, string> VersionOutputOverrideForTest { get; set; }
 
 	public static OfficialThreadDeletionResult DeleteThread(string codexHome, string threadId)
 	{
-		if (string.IsNullOrWhiteSpace(codexHome))
-		{
-			throw new ArgumentException("Codex 目录为空。", nameof(codexHome));
-		}
-		if (string.IsNullOrWhiteSpace(threadId))
-		{
-			throw new ArgumentException("Thread ID 为空。", nameof(threadId));
-		}
-		if (TestOverride != null)
-		{
-			OfficialThreadDeletionResult testResult = TestOverride(codexHome, threadId);
-			if (testResult == null)
-			{
-				throw new InvalidOperationException("Codex 官方删除测试回调没有返回结果。");
-			}
-			if (!testResult.Succeeded)
-			{
-				throw new InvalidOperationException(BuildFailureMessage(testResult.Error));
-			}
-			return testResult;
-		}
+		using var batch = OpenBatch(codexHome, new[] { threadId });
+		return batch.Delete(codexHome, threadId);
+	}
 
-		string codexPath = ResolveCodexPath();
-		if (string.IsNullOrWhiteSpace(codexPath))
-		{
-			throw new FileNotFoundException("没有找到可独立调用的 Codex CLI（codex.exe）。会话删除和旧侧边栏修复需要先安装 Codex CLI；为避免留下打不开的侧边栏记录，本次没有删除任何会话。");
-		}
-
-		string requestId = "ccm-delete-" + Guid.NewGuid().ToString("N");
-		ProcessStartInfo startInfo = new ProcessStartInfo
-		{
-			FileName = codexPath,
-			Arguments = "app-server --stdio",
-			WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory,
-			UseShellExecute = false,
-			RedirectStandardInput = true,
-			RedirectStandardOutput = true,
-			RedirectStandardError = true,
-			CreateNoWindow = true,
-			StandardOutputEncoding = Encoding.UTF8,
-			StandardErrorEncoding = Encoding.UTF8
-		};
-		startInfo.EnvironmentVariables["CODEX_HOME"] = Path.GetFullPath(codexHome);
-
-		using Process process = new Process { StartInfo = startInfo };
-		Task<string> standardError = null;
+	internal static Batch OpenBatch(string home, IEnumerable<string> approvedRoots)
+	{
+		CodexDesktopProjectRegistry.EnsureImportCanWrite(home);
+		var batch = new Batch(home, approvedRoots);
 		try
 		{
-			process.Start();
-			standardError = process.StandardError.ReadToEndAsync();
-			WriteRequest(process, new Dictionary<string, object>
-			{
-				{ "id", "ccm-initialize" },
-				{ "method", "initialize" },
-				{ "params", new Dictionary<string, object>
-					{
-						{ "clientInfo", new Dictionary<string, object>
-							{
-								{ "name", "codex-conversation-manager" },
-								{ "title", "Codex Conversation Manager" },
-								{ "version", typeof(CodexAppServerThreadDeletion).Assembly.GetName().Version?.ToString(3) ?? "0.0.0" }
-							}
-						}
-					}
-				}
-			});
-			WriteRequest(process, new Dictionary<string, object> { { "method", "initialized" } });
-			WriteRequest(process, new Dictionary<string, object>
-			{
-				{ "id", requestId },
-				{ "method", "thread/delete" },
-				{ "params", new Dictionary<string, object> { { "threadId", threadId } } }
-			});
-			process.StandardInput.Flush();
-
-			DateTime deadline = DateTime.UtcNow.AddMilliseconds(TimeoutMilliseconds);
-			while (DateTime.UtcNow < deadline)
-			{
-				int remaining = Math.Max(1, (int)(deadline - DateTime.UtcNow).TotalMilliseconds);
-				Task<string> readLine = process.StandardOutput.ReadLineAsync();
-				Task completed = Task.WhenAny(readLine, Task.Delay(remaining)).GetAwaiter().GetResult();
-				if (!ReferenceEquals(completed, readLine))
-				{
-					throw new TimeoutException("Codex 官方删除接口等待超时；本次没有继续执行本地删除。");
-				}
-				string line = readLine.GetAwaiter().GetResult();
-				if (line == null)
-				{
-					string stderr = ReadCompletedError(standardError, waitForCompletion: true);
-					throw new InvalidOperationException("Codex app-server 在返回删除结果前提前退出；本次没有继续执行本地删除。\n程序：" + codexPath + (string.IsNullOrWhiteSpace(stderr) ? string.Empty : "\n" + stderr));
-				}
-				Dictionary<string, object> response = ParseObject(line);
-				if (!string.Equals(Value(response, "id"), requestId, StringComparison.Ordinal))
-				{
-					continue;
-				}
-				if (response.TryGetValue("error", out object errorValue) && errorValue is Dictionary<string, object> error)
-				{
-					string message = Value(error, "message");
-					throw new InvalidOperationException(BuildFailureMessage(message));
-				}
-				return new OfficialThreadDeletionResult
-				{
-					Succeeded = true,
-					CodexPath = codexPath,
-					Error = string.Empty
-				};
-			}
-			throw new TimeoutException("Codex 官方删除接口没有返回结果；本次没有继续执行本地删除。");
+			batch.Initialize();
+			return batch;
 		}
-		catch (Exception ex) when (!(ex is InvalidOperationException) && !(ex is TimeoutException) && !(ex is FileNotFoundException))
+		catch
 		{
-			string stderr = ReadCompletedError(standardError, waitForCompletion: false);
-			throw new InvalidOperationException("无法调用 Codex 官方删除接口；为避免留下打不开的侧边栏记录，本次没有继续删除。" + (string.IsNullOrWhiteSpace(stderr) ? string.Empty : "\n" + stderr), ex);
-		}
-		finally
-		{
-			try
-			{
-				process.StandardInput.Close();
-			}
-			catch
-			{
-			}
-			try
-			{
-				if (!process.HasExited && !process.WaitForExit(1500))
-				{
-					process.Kill();
-					process.WaitForExit(1500);
-				}
-			}
-			catch
-			{
-			}
+			batch.Dispose();
+			throw;
 		}
 	}
 
-	public static string ResolveCodexPath()
+	// A single, synchronous, operation-local client. No outstanding deletes are
+	// pipelined and a failed or ambiguous call cannot be retried on a fresh server.
+	internal sealed class Batch : IDisposable
+	{
+		private readonly string home;
+		private readonly Queue<string> pending;
+		private readonly Func<string, string, OfficialThreadDeletionResult> testDelete;
+		private Process server;
+		private Task<string> stderr;
+		private bool disposed, failed, initialized;
+
+		internal Batch(string codexHome, IEnumerable<string> approvedRoots)
+		{
+			if (string.IsNullOrWhiteSpace(codexHome)) throw new ArgumentException("Codex 目录为空。", nameof(codexHome));
+			home = Path.GetFullPath(codexHome);
+			pending = new Queue<string>(approvedRoots);
+			var seen = new HashSet<Guid>();
+			if (pending.Count == 0 || pending.Any(id => !Guid.TryParse(id, out var parsed) || !seen.Add(parsed)))
+				throw new InvalidDataException("删除范围中的会话 ID 无效或重复。");
+			testDelete = TestOverride;
+		}
+
+		internal bool Owns(string codexHome, Process candidate) =>
+			!disposed && !failed && server != null && SameHome(codexHome) &&
+			candidate.Id == server.Id && !server.HasExited;
+
+		private bool SameHome(string other) => !string.IsNullOrWhiteSpace(other) &&
+			string.Equals(TextHelpers.CanonicalPath(home), TextHelpers.CanonicalPath(other), StringComparison.OrdinalIgnoreCase);
+
+		internal void Initialize()
+		{
+			if (disposed || initialized) throw new InvalidOperationException("当前删除批次不能重复初始化。");
+			initialized = true;
+			if (testDelete != null) return;
+			string path = ResolveCodexPath(home);
+			if (string.IsNullOrWhiteSpace(path))
+				throw new FileNotFoundException("没有找到可独立调用的 Codex CLI（codex.exe）。本次没有删除任何会话。");
+			var info = new ProcessStartInfo
+			{
+				FileName = path,
+				Arguments = "app-server --stdio",
+				WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory,
+				UseShellExecute = false,
+				RedirectStandardInput = true,
+				RedirectStandardOutput = true,
+				RedirectStandardError = true,
+				CreateNoWindow = true,
+				StandardOutputEncoding = Encoding.UTF8,
+				StandardErrorEncoding = Encoding.UTF8
+			};
+			info.EnvironmentVariables["CODEX_HOME"] = home;
+			server = Process.Start(info) ?? throw new IOException("无法启动 Codex 后台进程。");
+			stderr = ReadErrorTail(server.StandardError);
+			var init = Call("initialize", new {
+				clientInfo = new { name = "codex-conversation-manager", title = "Codex Conversation Manager",
+					version = typeof(CodexAppServerThreadDeletion).Assembly.GetName().Version?.ToString(3) ?? "0.0.0" }
+			});
+			string reported = Value(init, "codexHome");
+			if (!Path.IsPathRooted(reported) || !SameHome(reported))
+				throw new InvalidDataException("Codex 未确认本次操作的数据目录，已停止删除。请检查 Codex CLI 版本与数据目录。");
+			WriteRequest(server, new Dictionary<string, object> { ["method"] = "initialized" });
+		}
+
+		internal void EnsureReady(string codexHome, string threadId)
+		{
+			if (disposed || failed || !initialized || !SameHome(codexHome) || pending.Count == 0 ||
+				!string.Equals(pending.Peek(), threadId, StringComparison.Ordinal))
+				throw new InvalidOperationException("删除范围已变化，请重新核查。");
+			if (server != null && server.HasExited) throw ServerExited();
+		}
+
+		internal OfficialThreadDeletionResult Delete(string codexHome, string threadId)
+		{
+			try
+			{
+				EnsureReady(codexHome, threadId);
+				CodexDesktopProjectRegistry.EnsureImportCanWrite(codexHome, this);
+				if (testDelete != null)
+				{
+					var result = testDelete(codexHome, threadId);
+					if (result?.Succeeded != true) throw new InvalidOperationException(BuildFailureMessage(result?.Error));
+					pending.Dequeue();
+					return result;
+				}
+				var reply = Call("thread/delete", new { threadId });
+				// The Codex success payload for thread/delete is an empty object.
+				if (reply.Count != 0) throw new InvalidDataException("无法确认 Codex 删除结果，已停止后续操作。");
+				pending.Dequeue();
+				return new OfficialThreadDeletionResult { Succeeded = true, CodexPath = server.StartInfo.FileName, Error = string.Empty };
+			}
+			catch
+			{
+				failed = true;
+				throw;
+			}
+		}
+
+		private Dictionary<string, object> Call(string method, object parameters)
+		{
+			if (server.HasExited) throw ServerExited();
+			string id = "ccm-" + Guid.NewGuid().ToString("N");
+			WriteRequest(server, new Dictionary<string, object> {
+				["method"] = method, ["id"] = id, ["params"] = parameters
+			});
+			server.StandardInput.Flush();
+			var clock = Stopwatch.StartNew();
+			while (clock.ElapsedMilliseconds < TimeoutMilliseconds)
+			{
+				var read = server.StandardOutput.ReadLineAsync();
+				if (!read.Wait(Math.Max(1, TimeoutMilliseconds - (int)clock.ElapsedMilliseconds))) break;
+				string line = read.GetAwaiter().GetResult();
+				if (line == null) throw ServerExited();
+				var response = ParseObject(line);
+				// Notifications may occur between request and reply. A malformed
+				// reply or one for any other request is never proof of deletion.
+				if (!response.ContainsKey("id") && response.ContainsKey("method")) continue;
+				if (Value(response, "id") != id || response.ContainsKey("method"))
+					throw new InvalidDataException("Codex 响应与本次请求不匹配，已停止后续操作。");
+				if (response.TryGetValue("error", out object error) && error != null)
+					throw new InvalidOperationException(BuildFailureMessage(Value(error as Dictionary<string, object>, "message")));
+				if (!(response.TryGetValue("result", out var raw) && raw is Dictionary<string, object> result))
+					throw new InvalidDataException("Codex 响应缺少确认结果，已停止后续操作。");
+				return result;
+			}
+			throw new TimeoutException("等待 Codex 确认超时，已停止后续操作。请刷新并核对结果。");
+		}
+
+		private Exception ServerExited()
+		{
+			string detail = ReadCompletedError(stderr, waitForCompletion: true);
+			return new IOException("Codex 后台进程在返回确认前退出，已停止后续操作，请刷新核对。" +
+				(string.IsNullOrWhiteSpace(detail) ? "" : "\n" + detail));
+		}
+
+		private static async Task<string> ReadErrorTail(StreamReader reader)
+		{
+			var tail = new StringBuilder();
+			var buffer = new char[4096];
+			int count;
+			while ((count = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0)
+			{
+				tail.Append(buffer, 0, count);
+				if (tail.Length > 2000) tail.Remove(0, tail.Length - 2000);
+			}
+			return tail.ToString();
+		}
+
+		public void Dispose()
+		{
+			if (disposed) return;
+			disposed = true;
+			if (server == null) return;
+			try
+			{
+				try { server.StandardInput.Close(); } catch (IOException) { }
+				if (!server.HasExited && !server.WaitForExit(1500))
+				{
+					if (!server.HasExited) server.Kill();
+					if (!server.WaitForExit(1500)) throw new IOException("Codex 后台进程未能退出，请核对删除结果。");
+				}
+			}
+			finally { server.Dispose(); }
+		}
+	}
+
+	public static string ResolveCodexPath() => ResolveCodexPath(CodexCatalog.ResolveCodexHome());
+
+	private static string ResolveCodexPath(string codexHome)
 	{
 		string explicitPath = ResolveExistingCandidate(Environment.GetEnvironmentVariable("CODEX_MIGRATOR_CODEX_PATH"));
 		if (!string.IsNullOrWhiteSpace(explicitPath))
@@ -208,7 +253,7 @@ internal static class CodexAppServerThreadDeletion
 			}
 		}
 
-		return SelectNewestCodexCandidate(candidates);
+		return SelectNewestCodexCandidate(candidates, codexHome);
 	}
 
 	internal static string SelectNewestCodexCandidateForTest(IEnumerable<string> candidates)
@@ -223,13 +268,13 @@ internal static class CodexAppServerThreadDeletion
 		return candidates;
 	}
 
-	private static string SelectNewestCodexCandidate(IEnumerable<string> candidates)
+	private static string SelectNewestCodexCandidate(IEnumerable<string> candidates, string codexHome = null)
 	{
 		return (candidates ?? Enumerable.Empty<string>())
 			.Distinct(StringComparer.OrdinalIgnoreCase)
 			.Select((candidate, order) => new { Path = ResolveExistingCandidate(candidate), Order = order })
 			.Where(candidate => !string.IsNullOrWhiteSpace(candidate.Path))
-			.Select(candidate => new { candidate.Path, candidate.Order, Version = ReadCodexVersion(candidate.Path) })
+			.Select(candidate => new { candidate.Path, candidate.Order, Version = ReadCodexVersion(candidate.Path, codexHome) })
 			.OrderByDescending(candidate => candidate.Version)
 			.ThenBy(candidate => candidate.Order)
 			.Select(candidate => candidate.Path)
@@ -302,19 +347,12 @@ internal static class CodexAppServerThreadDeletion
 		}
 	}
 
-	private static Version ReadCodexVersion(string path)
+	private static Version ReadCodexVersion(string path, string codexHome)
 	{
 		Func<string, string> testOverride = VersionOutputOverrideForTest;
 		if (testOverride != null)
 		{
 			return ParseCodexVersion(testOverride(path));
-		}
-		lock (VersionCacheGate)
-		{
-			if (VersionCache.TryGetValue(path, out Version cached))
-			{
-				return cached;
-			}
 		}
 		Version resolved = new Version(0, 0);
 		try
@@ -325,15 +363,8 @@ internal static class CodexAppServerThreadDeletion
 		catch
 		{
 		}
-		if (resolved.CompareTo(new Version(0, 0)) == 0)
-		{
-			resolved = ProbeCodexVersion(path);
-		}
-		lock (VersionCacheGate)
-		{
-			VersionCache[path] = resolved;
-		}
-		return resolved;
+		if (resolved > new Version(0, 0)) return resolved;
+		return TestOverride != null ? ProbeCodexVersion(path) : CodexCliVersionCache.GetOrProbe(path, ProbeCodexVersion, codexHome);
 	}
 
 	private static Version ProbeCodexVersion(string path)

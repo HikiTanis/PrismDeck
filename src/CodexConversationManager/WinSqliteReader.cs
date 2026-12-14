@@ -123,6 +123,57 @@ internal static class WinSqliteReader
 		}
 	}
 
+	// Display rows have one preferred parent. A destructive operation must also
+	// see conflicting parents and spawn edges whose child has no threads row.
+	internal static List<(string Id, string ParentThreadId)> ReadDeletionEdges(string databasePath)
+	{
+		IntPtr db = IntPtr.Zero;
+		var result = new List<(string Id, string ParentThreadId)>();
+		void Query(string sql, Action<IntPtr> row = null)
+		{
+			IntPtr statement = IntPtr.Zero;
+			try
+			{
+				if (sqlite3_prepare_v2(db, Utf8(sql), -1, out statement, IntPtr.Zero) != SQLITE_OK)
+					throw new InvalidDataException("无法校验 Codex 会话关联：" + Error(db));
+				int status;
+				while ((status = sqlite3_step(statement)) == SQLITE_ROW) row?.Invoke(statement);
+				if (status != SQLITE_DONE)
+					throw new InvalidDataException("无法校验 Codex 会话关联：" + Error(db));
+			}
+			finally
+			{
+				if (statement != IntPtr.Zero) sqlite3_finalize(statement);
+			}
+		}
+		try
+		{
+			if (sqlite3_open_v2(Utf8(databasePath), out db, SQLITE_OPEN_READONLY, IntPtr.Zero) != SQLITE_OK)
+				throw new InvalidDataException("无法只读打开 Codex 索引：" + Error(db));
+			// Read schema and both edge sets in one snapshot. Missing legacy
+			// tables are allowed, but a failed query is never an empty graph.
+			Query("BEGIN");
+			var threads = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+			var edges = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+			Query("PRAGMA table_info([threads])", s => threads.Add(ColumnText(s, 1)));
+			Query("PRAGMA table_info([thread_spawn_edges])", s => edges.Add(ColumnText(s, 1)));
+			if ((threads.Count > 0 && !threads.Contains("id")) ||
+				(edges.Count > 0 && (!edges.Contains("parent_thread_id") || !edges.Contains("child_thread_id"))))
+				throw new InvalidDataException("无法识别 Codex 会话关联表结构，未执行删除。");
+			void AddEdge(IntPtr s) => result.Add((ColumnText(s, 0), ColumnText(s, 1)));
+			if (threads.Contains("parent_thread_id"))
+				Query("SELECT id, parent_thread_id FROM threads WHERE parent_thread_id <> ''", AddEdge);
+			if (edges.Count > 0)
+				Query("SELECT child_thread_id, parent_thread_id FROM thread_spawn_edges WHERE parent_thread_id <> ''", AddEdge);
+			Query("COMMIT");
+			return result;
+		}
+		finally
+		{
+			if (db != IntPtr.Zero) sqlite3_close_v2(db);
+		}
+	}
+
 	private static bool TableExists(IntPtr db, string tableName)
 	{
 		IntPtr statement = IntPtr.Zero;

@@ -207,8 +207,8 @@ function importApply(home, r, guard = a.assertOffline) {
       guard(); a.assertUnchanged(p.w);
       if (JSON.stringify(lineage(home)) !== JSON.stringify(p.links)) fail('同源索引已变化。');
       for (const item of p.actions) if (item.current && JSON.stringify(files(a.safe(home, item.current.relative))) !== JSON.stringify(item.currentFiles)) fail('目标会话内容在导入前变化，已停止。');
-      for (const move of m.moves) { const target = a.safe(b.dir, move.target); fs.mkdirSync(path.dirname(target), { recursive: true }); fs.renameSync(a.safe(home, move.source), target); }
-      for (const created of m.createdPaths) { const target = a.safe(home, created.source); fs.mkdirSync(path.dirname(target), { recursive: true }); fs.renameSync(a.safe(b.dir, created.staged), target); }
+      for (const move of m.moves) { const target = a.safe(b.dir, move.target); fs.mkdirSync(path.dirname(target), { recursive: true }); a.moveEntry(home, a.safe(home, move.source), target); }
+      for (const created of m.createdPaths) { const target = a.safe(home, created.source); fs.mkdirSync(path.dirname(target), { recursive: true }); a.moveEntry(home, a.safe(b.dir, created.staged), target); }
       a.assertUnchanged(p.w); a.atomic(lineagePath(home), linksAfter); a.atomic(p.w.file, after);
       m.state = 'completed'; b.save();
       return { count: p.count, skipped: p.skipped, warnings: p.warnings, batch: b.batch };
@@ -233,7 +233,7 @@ function rollbackImport(home, dir, m) {
   }
   for (const move of [...m.moves].reverse()) {
     const target = a.safe(home, move.source), backup = a.safe(dir, move.target);
-    if (fs.existsSync(backup)) { if (fs.existsSync(target)) fail('回滚目标已存在。'); fs.mkdirSync(path.dirname(target), { recursive: true }); fs.renameSync(backup, target); }
+    if (fs.existsSync(backup)) { if (fs.existsSync(target)) fail('回滚目标已存在。'); fs.mkdirSync(path.dirname(target), { recursive: true }); a.moveEntry(home, backup, target); }
   }
   if (m.lineageBefore) a.atomic(lineagePath(home), m.lineageBefore); else if (fs.existsSync(lineagePath(home))) fs.unlinkSync(lineagePath(home));
   a.atomic(w.file, m.before); m.state = 'rolledBack'; a.atomic(path.join(dir, 'manifest.json'), m);

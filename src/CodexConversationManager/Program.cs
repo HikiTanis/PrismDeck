@@ -849,6 +849,9 @@ internal static class Program
 			ExactBundleWriter.CreateSingleSessionBundle(session, text7);
 			ZstdRolloutSelfTest.Run(Path.Combine(text, "zstd-selftest"));
 			StorageSafetySelfTest.Run(Path.Combine(text, "storage-safety-selftest"));
+			CodexCliVersionCacheSelfTest.Run(Path.Combine(text, "codex-cli-cache-selftest"));
+			DeletionHeaderSafetySelfTest.Run(Path.Combine(text, "codex-header-selftest"));
+			CodexSessionIndexSelfTest.Run(Path.Combine(text, "codex-session-index-selftest"));
 			string newProject = Path.Combine(text, "new-project");
 			Directory.CreateDirectory(newProject);
 			Dictionary<string, string> dictionary4 = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

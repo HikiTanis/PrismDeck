@@ -61,14 +61,54 @@ internal static class DesktopPreviewCache
             if (string.IsNullOrWhiteSpace(request.sessionPath) || !Guid.TryParse(request.id, out Guid id)) return null;
             string database = WinSqliteMaintenance.FindActiveDatabase(home);
             if (string.IsNullOrWhiteSpace(database)) return null;
-            string selected = WinSqliteReader.ReadThreads(database, id).FirstOrDefault()?.RolloutPath;
-            if (string.IsNullOrWhiteSpace(selected) || TextHelpers.CanonicalPath(request.sessionPath) !=
-                TextHelpers.CanonicalPath(RolloutStorage.ResolveExistingPath(TextHelpers.StripExtendedPrefix(selected)))) return null;
+            var rows = WinSqliteReader.ReadThreads(database, id);
+            if (rows.Count != 1 || rows[0].Id != request.id) return null;
+            var session = NativeSessionCatalog.IndexedPreview(home, rows[0], request.sessionPath);
+            if (session == null) return null;
+            // Derive the project from the live desktop registry and the actual
+            // header, not from the caller's path or a cached project assignment.
+            if (CodexCatalog.IndexedProjectId(home, session) != request.projectId) return null;
+            var result = Create(request, home, session);
+            // The active head can move during decompression. Discard the stale page.
+            var current = WinSqliteReader.ReadThreads(database, id);
+            if (current.Count != 1 || current[0].RolloutPath != rows[0].RolloutPath ||
+                current[0].Cwd != rows[0].Cwd)
+                throw new IOException("Conversation changed. Refresh the list.");
+            return result;
         }
         string key = Key(request, home, request.sessionPath);
-        return key == null ? null : Read(key, request.offset ?? 0);
+        return key == null ? null : Read(key, request.offset ?? 0, request.omitNavigation);
     }
-    private static object Read(string key, int offset, bool cacheHit = true)
+
+    // Older engines use the JSON index and ignore bytes beyond the last message.
+    // A footer lets later pages seek directly without parsing the entire Q&A rail.
+    private const long OffsetMagic = 0x315844494D434350;
+    private const int FooterBytes = sizeof(int) + sizeof(long);
+    private static bool SeekPage(BinaryReader reader, int offset, out int total)
+    {
+        total = 0;
+        var stream = reader.BaseStream;
+        if (stream.Length < FooterBytes) return false;
+        stream.Position = stream.Length - FooterBytes;
+        total = reader.ReadInt32();
+        if (reader.ReadInt64() != OffsetMagic || total < 0) return false;
+        long start = stream.Length - FooterBytes - total * (long)sizeof(long);
+        if (start < 0) return false;
+        if (offset >= total) return true;
+        stream.Position = start + offset * (long)sizeof(long);
+        long position = reader.ReadInt64();
+        if (position < 0 || position >= start) return false;
+        stream.Position = position;
+        return true;
+    }
+
+    private static object Page(string key, int offset, List<Message> messages, int total, List<Navigation> navigation, bool cacheHit)
+    {
+        int nextOffset = offset + messages.Count;
+        return new { messages, total, nextOffset, hasMore = nextOffset < total, revision = key, cacheHit, navigation };
+    }
+
+    private static object Read(string key, int offset, bool omitNavigation)
     {
         if (offset < 0) throw new InvalidDataException("Invalid preview offset.");
         string indexPath = Path.Combine(Root, key + ".json"), bodyPath = Path.Combine(Root, key + ".bin");
@@ -77,17 +117,25 @@ internal static class DesktopPreviewCache
             if (!File.Exists(indexPath) || !File.Exists(bodyPath)) return null;
             if (File.GetLastWriteTimeUtc(indexPath) < DateTime.UtcNow.AddHours(-24)) return null;
             var serializer = JsonSerialization.NewSerializer();
-            Index index = serializer.Deserialize<Index>(File.ReadAllText(indexPath, Encoding.UTF8));
             var page = new List<Message>();
+            int total;
+            var navigation = new List<Navigation>();
             using (FileStream stream = new FileStream(bodyPath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
             using (BinaryReader reader = new BinaryReader(stream, Encoding.UTF8))
-                for (int i = offset; i < index.offsets.Count && i < (long)offset + 20; i++)
+            {
+                if (!omitNavigation || offset == 0 || !SeekPage(reader, offset, out total))
                 {
-                    stream.Position = index.offsets[i];
-                    page.Add(serializer.Deserialize<Message>(reader.ReadString()));
+                    Index index = serializer.Deserialize<Index>(File.ReadAllText(indexPath, Encoding.UTF8));
+                    if (index?.offsets == null || index.navigation == null) return null;
+                    total = index.offsets.Count;
+                    if (!omitNavigation || offset == 0) navigation = index.navigation;
+                    if (offset < total) stream.Position = index.offsets[offset];
                 }
+                for (int i = offset; i < total && i < (long)offset + 20; i++)
+                    page.Add(serializer.Deserialize<Message>(reader.ReadString()));
+            }
             File.SetLastAccessTimeUtc(indexPath, DateTime.UtcNow);
-            return new { messages = page, total = index.offsets.Count, nextOffset = offset + page.Count, hasMore = offset + page.Count < index.offsets.Count, revision = key, cacheHit, navigation = index.navigation };
+            return Page(key, offset, page, total, navigation, true);
         }
         catch (Exception e) when (e is IOException || e is ArgumentException || e is InvalidOperationException) { return null; }
     }
@@ -97,14 +145,17 @@ internal static class DesktopPreviewCache
         string path = CodexCatalog.ResolveSessionPath(session);
         string key = Key(request, home, path);
         if (key == null) throw new IOException("Conversation changed. Refresh the list.");
-        return GetOrCreate(key,request.offset ?? 0,accept => {
-            var messages = (BackendContext.IsDsh ? DshService.ReadConversation(session) : ConversationReader.Read(session)).Messages;
-            foreach (var message in messages)
+        return GetOrCreate(key,request.offset ?? 0,request.omitNavigation,accept => {
+            void Emit(ConversationMessage message)
             {
                 string text = message.Text;
                 accept(new Message { role = message.IsNotice ? "notice" : message.IsUser ? "user" : "assistant", time = message.DisplayTime,
                     text = text, truncated = text.Length > 100000 });
             }
+            if (BackendContext.IsDsh)
+                foreach (var message in DshService.ReadConversation(session).Messages) Emit(message);
+            else
+                ConversationReader.Read(session, Emit);
             if (key != Key(request, home, path)) throw new IOException("Conversation changed while reading. Please reopen it.");
         });
     }
@@ -117,12 +168,12 @@ internal static class DesktopPreviewCache
         string key = NodeAdapter.Call<string>(identity,script,"Antigravity");
         if (key == "") return NodeAdapter.Call<object>(request,script,"Antigravity");
         if (key == null || key.Length != 64 || key.Any(c => !Uri.IsHexDigit(c))) throw new IOException("Invalid preview revision.");
-        return GetOrCreate(key,request.offset ?? 0,accept =>
+        return GetOrCreate(key,request.offset ?? 0,request.omitNavigation,accept =>
             NodeAdapter.Stream(new { action = "streamPreview", request.provider, request.id, request.home, request.projectId,
                 request.language, request.sessionPath, revision = key },script,accept),
             () => key == NodeAdapter.Call<string>(identity,script,"Antigravity"));
     }
-    private static object GetOrCreate(string key, int offset, Action<Action<Message>> streamMessages, Func<bool> stillCurrent = null)
+    private static object GetOrCreate(string key, int offset, bool omitNavigation, Action<Action<Message>> streamMessages, Func<bool> stillCurrent = null)
     {
         if (offset < 0) throw new InvalidDataException("Invalid preview offset.");
         Directory.CreateDirectory(Root);
@@ -138,13 +189,15 @@ internal static class DesktopPreviewCache
         try
         {
             if (waited && stillCurrent != null && !stillCurrent()) throw new IOException("Conversation changed while waiting. Please reopen it.");
-            object cached = Read(key, offset);
+            object cached = Read(key, offset, omitNavigation);
             if (cached != null) return cached;
             Index index = new Index();
+            var page = new List<Message>(20);
             var serializer = JsonSerialization.NewSerializer();
             Navigation current = null;
             using (FileStream output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             using (BinaryWriter writer = new BinaryWriter(output, Encoding.UTF8))
+            {
                 streamMessages(message =>
                 {
                     if (message.role == "user")
@@ -155,17 +208,22 @@ internal static class DesktopPreviewCache
                     else if (message.role == "assistant" && current != null && string.IsNullOrEmpty(current.answer)) current.answer = Compact(message.text, 300);
                     index.offsets.Add(output.Position);
                     if (message.text.Length > 100000) message.text = message.text.Substring(0,100000);
+                    if (index.offsets.Count > offset && page.Count < 20) page.Add(message);
                     writer.Write(serializer.Serialize(message));
                 });
+                foreach (long position in index.offsets) writer.Write(position);
+                writer.Write(index.offsets.Count);
+                writer.Write(OffsetMagic);
+            }
             string body = Path.Combine(Root, key + ".bin"), metadata = Path.Combine(Root, key + ".json");
             File.Delete(metadata);
             File.Delete(body);
             File.Move(temporary, body);
             File.WriteAllText(temporary, serializer.Serialize(index), new UTF8Encoding(false));
             File.Move(temporary, metadata);
-            object result = Read(key, offset, false);
             Trim(key);
-            return result ?? throw new IOException("Could not read the conversation cache.");
+            return Page(key, offset, page, index.offsets.Count,
+                omitNavigation && offset > 0 ? new List<Navigation>() : index.navigation, false);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); mutex.ReleaseMutex(); }
     }

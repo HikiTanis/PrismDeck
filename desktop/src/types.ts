@@ -430,6 +430,7 @@ export interface Preview {
 
 export interface ReadRequest {
   sessionPath?: string;
+  omitNavigation?: boolean;
   action: "list" | "preview" | "storage";
   provider: Provider;
   home?: string;

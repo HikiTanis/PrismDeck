@@ -4,9 +4,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A cache per report type. Only blocking workers take this lock during a scan.
+/// Serialize scans without blocking reads of already completed reports.
 pub struct ReportCache<K, V> {
     entries: Mutex<VecDeque<(K, Instant, Arc<V>)>>,
+    scan: Mutex<()>,
     capacity: usize,
     ttl: Duration,
 }
@@ -15,9 +16,18 @@ impl<K: PartialEq, V> ReportCache<K, V> {
     pub fn new(capacity: usize, ttl: Duration) -> Self {
         Self {
             entries: Mutex::new(VecDeque::new()),
+            scan: Mutex::new(()),
             capacity,
             ttl,
         }
+    }
+
+    fn lookup(&self, key: &K, requested_at: Instant, force: bool) -> Result<Option<Arc<V>>, String> {
+        let entries = self.entries.lock().map_err(|_| "Report cache unavailable")?;
+        Ok(entries.iter().find_map(|(k, built_at, result)| {
+            (k == key && (*built_at >= requested_at || (!force && built_at.elapsed() < self.ttl)))
+                .then(|| Arc::clone(result))
+        }))
     }
 
     pub fn get_or_build(
@@ -27,19 +37,17 @@ impl<K: PartialEq, V> ReportCache<K, V> {
         force: bool,
         build: impl FnOnce() -> V,
     ) -> Result<Arc<V>, String> {
-        let mut entries = self
-            .entries
-            .lock()
-            .map_err(|_| "Report cache unavailable")?;
-        if let Some(i) = entries.iter().position(|(k, _, _)| k == &key) {
-            let (_, built_at, result) = &entries[i];
-            // A scan completed while this caller was waiting, even if it asked to refresh.
-            if *built_at >= requested_at || (!force && built_at.elapsed() < self.ttl) {
-                return Ok(Arc::clone(result));
-            }
-            entries.remove(i);
+        if let Some(hit) = self.lookup(&key, requested_at, force)? {
+            return Ok(hit);
+        }
+        let _scan = self.scan.lock().map_err(|_| "Report scan unavailable")?;
+        // Another window may have completed the same scan while we waited.
+        if let Some(hit) = self.lookup(&key, requested_at, force)? {
+            return Ok(hit);
         }
         let result = Arc::new(build());
+        let mut entries = self.entries.lock().map_err(|_| "Report cache unavailable")?;
+        entries.retain(|(k, _, _)| k != &key);
         if entries.len() == self.capacity {
             entries.pop_front();
         }
@@ -49,7 +57,7 @@ impl<K: PartialEq, V> ReportCache<K, V> {
 
     pub fn latest(&self) -> Option<Arc<V>> {
         self.entries
-            .try_lock()
+            .lock()
             .ok()?
             .back()
             .map(|(_, _, v)| v.clone())
@@ -93,6 +101,28 @@ mod tests {
             *cache.get_or_build((), Instant::now(), true, || 1).unwrap(),
             1
         );
+    }
+
+    #[test]
+    fn completed_report_remains_readable_during_an_unrelated_scan() {
+        let cache = ReportCache::new(2, Duration::from_secs(60));
+        cache.get_or_build(1, Instant::now(), false, || 11).unwrap();
+        let (ready, started) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                cache.get_or_build(2, Instant::now(), false, move || {
+                    ready.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                    22
+                }).unwrap()
+            });
+            started.recv().unwrap();
+            assert_eq!(*cache.latest().unwrap(), 11);
+            assert_eq!(*cache.get_or_build(1, Instant::now(), false, || 0).unwrap(), 11);
+            resume.send(()).unwrap();
+        });
+        assert_eq!(*cache.latest().unwrap(), 22);
     }
 
     #[test]

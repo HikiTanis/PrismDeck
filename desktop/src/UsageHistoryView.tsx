@@ -1,5 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ModelPriceEditor } from "./ModelPriceEditor";
+import { whileVisible } from "./liveTelemetry";
 import { Button } from "./components/ui";
 import { EffortSignalBars } from "./components/EffortSignalBars";
 import { Icon } from "./components/Icon";
@@ -219,7 +220,9 @@ export function UsageHistoryView({
   useEffect(() => {
     const fetchHistory = gateway.getUsageHistory?.bind(gateway);
     if (!fetchHistory) return;
-    let active = true;
+    let visible = false;
+    let revision = 0;
+    let timer: number | undefined;
     let pending = false;
     setLoading(true);
     setError("");
@@ -227,26 +230,34 @@ export function UsageHistoryView({
     setHoveredIdx(null);
     setPinnedIdx(null);
     async function refresh() {
-      if (!active || pending || document.hidden) return;
+      if (!visible || pending) return;
+      const before = revision;
       pending = true;
       try {
         const result = await fetchHistory!(rangeKey, providerFilter);
-        if (active) { setReport(result); setError(""); }
+        if (before === revision) { setReport(result); setError(""); }
       } catch (reason) {
-        if (active) setError(String(reason));
+        if (before === revision) setError(String(reason));
       } finally {
         pending = false;
-        if (active) setLoading(false);
+        if (visible) {
+          if (before !== revision) void refresh();
+          else {
+            setLoading(false);
+            timer = window.setTimeout(refresh, 15_000);
+          }
+        }
       }
     }
-    void refresh();
-    const timer = window.setInterval(refresh, 15000);
-    document.addEventListener("visibilitychange", refresh);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", refresh);
-    };
+    return whileVisible(() => {
+      visible = true;
+      void refresh();
+      return () => {
+        visible = false;
+        revision++;
+        window.clearTimeout(timer);
+      };
+    });
   }, [gateway, rangeKey, providerFilter, priceRevision]);
 
   const daily = report?.daily || [];

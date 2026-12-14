@@ -283,8 +283,8 @@ internal static class ProjectPayloadService
 
 	public static string Sha256File(string path)
 	{
-		using SHA256 sha = SHA256.Create();
-		using FileStream input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+		using SHA256 sha = new SHA256Cng();
+		using FileStream input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536, FileOptions.SequentialScan);
 		byte[] hash = sha.ComputeHash(input);
 		StringBuilder text = new StringBuilder(hash.Length * 2);
 		foreach (byte value in hash)

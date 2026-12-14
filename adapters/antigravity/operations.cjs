@@ -3,7 +3,7 @@ const fs = require('node:fs'), path = require('node:path');
 const crypto = require('node:crypto');
 const {spawnSync} = require('node:child_process');
 const {DatabaseSync} = require('node:sqlite');
-const {list, resolveHome, readSummaryDatabase} = require('./backend.cjs');
+const {list, resolveHome, readSummaryDatabase, deletionCatalog} = require('./backend.cjs');
 const {physicalPath, samePath, containsPath} = require('./paths.cjs');
 const idx = require('./index-store.cjs');
 const {idsOf,checked,sessionPaths,captureIndex,hubFile,nativeDb,tableExists} = idx;
@@ -134,7 +134,7 @@ function transact(home,ids,prepare) {
       if(exists(original)) moves.push({from:rel,to:next()});
       moves.push({from:stage,to:rel});
     };
-    const result=prepare(db,{moves,write,next});
+    const result=prepare(db,{moves,write,next,before});
     const j={ids,before,after:digest(idx.captureRows(db,ids)),moves,started:0,clean:result.clean};
     for(const m of moves) {
       const source=securityPath(home,m.from), stamp=hashTree(source).hash;
@@ -233,8 +233,13 @@ function relations(home) {
   });
 }
 function descendants(values,edges) {
-  const ids=new Set(values);
-  let previous; do {previous=ids.size;for(const e of edges) if(ids.has(e.parent)) ids.add(e.id);} while(previous!==ids.size);
+  const ids=new Set(values), children=new Map();
+  for(const {id,parent} of edges) {
+    if(!parent) continue;
+    if(!children.has(parent)) children.set(parent,[]);
+    children.get(parent).push(id);
+  }
+  for(const id of ids) for(const child of children.get(id)||[]) ids.add(child);
   return idsOf([...ids]);
 }
 function directoryProof(folder) {
@@ -246,14 +251,16 @@ function directoryProof(folder) {
   } catch { return null; }
 }
 function referenced(catalog,folder,omitted) {
-  return catalog.projects.some(p=>p.sessions.some(s=>!omitted.includes(s.id)) &&
+  const excluded=new Set(omitted);
+  return catalog.projects.some(p=>p.sessions.some(s=>!excluded.has(s.id)) &&
     (p.workspaceRoots || [p.path]).some(root=>{
       if(!root || !path.isAbsolute(root)) return false;
       try {return containsPath(folder,root) || containsPath(root,folder);} catch {return true;}
     }));
 }
 function projectProof(catalog,ids) {
-  const projects=catalog.projects.filter(p=>p.sessions.some(s=>ids.includes(s.id)));
+  const selected=new Set(ids);
+  const projects=catalog.projects.filter(p=>p.sessions.some(s=>selected.has(s.id)));
   if(catalog.warnings.length || projects.length!==1 || !projects[0].canBackupFiles || !projects[0].sessions.some(s=>!s.subagent) ||
      referenced(catalog,projects[0].path,ids)) return null;
   const folder=projects[0].path, proof=directoryProof(folder);
@@ -261,10 +268,13 @@ function projectProof(catalog,ids) {
 }
 function deletionPlan(home,r) {
   if(r.projectMode && r.projectMode!=='none') throw Error('Project folder operations must use the desktop project confirmation.');
-  const requested=idsOf(r.ids), catalog=list(home,r.language);
-  const byId=new Map(catalog.projects.flatMap(p=>p.sessions.map(s=>[s.id,{...s,projectPath:p.path}])));
+  const requested=idsOf(r.ids);
+  checked(home,nativeDb);
+  const catalog=deletionCatalog(home,r.language,edges=>descendants(requested,edges));
+  const ids=[...catalog.selected], byId=new Map();
+  for(const p of catalog.projects) for(const s of p.sessions)
+    if(catalog.selected.has(s.id)) byId.set(s.id,{...s,projectPath:p.path});
   if(requested.some(id=>!byId.has(id))) throw Error('Conversation selection changed.');
-  const ids=descendants(requested,relations(home));
   if(!exists(checked(home,nativeDb)) || ids.some(id=>!exists(checked(home,'conversations/'+id+'.db'))))
     throw Error('Native SQLite conversation storage is required for deletion.');
   const sessions=ids.map(id=>{const s=byId.get(id);if(!s) throw Error('A related conversation has no local file. Check the index first.');return {id,title:s.title,subagent:s.subagent,projectPath:s.projectPath};});
@@ -288,8 +298,12 @@ function deleteSelected(home,r) {
   const p=deletionPlan(home,r);
   if(p.token!==r.token) throw Error('Deletion scope changed. Review it again.');
   const batch=crypto.randomUUID(), dir=trash+'/'+batch;
-  return transact(home,p.ids,(db,{moves,write})=>{
-    if(digest(selectedIndex(db,home,p.ids))!==digest(p.snapshot)) throw Error('Conversation index changed.');
+  return transact(home,p.ids,(db,{moves,write,before})=>{
+    // The transaction has just hashed these exact rows under BEGIN IMMEDIATE.
+    // Recheck the external hub independently without scanning the FTS table twice.
+    const selected=new Set(p.ids);
+    const hub=idx.readHub(home).filter(r=>selected.has(r.id)).map(r=>r.raw.toString('base64'));
+    if(before!==digest(p.snapshot.tables) || digest(hub)!==digest(p.snapshot.hub)) throw Error('Conversation index changed.');
     for(const f of p.files) moves.push({from:f.rel,to:dir+'/files/'+f.rel,hash:f.hash});
     write(dir+'/meta.json',JSON.stringify({ids:p.ids,sessions:p.sessions,files:p.files,index:p.snapshot,folder:p.folder,deleted:new Date().toISOString()}));
     dropIndex(home,db,p.ids,write);

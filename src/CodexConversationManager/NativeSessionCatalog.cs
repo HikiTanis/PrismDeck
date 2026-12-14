@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 namespace CodexConversationManager;
@@ -26,8 +27,35 @@ internal static class NativeSessionCatalog
 		return Scan(CodexCatalog.ResolveCodexHome());
 	}
 
-	public static List<SessionInfo> Scan(string codexHome)
+	// Read-only fast path. A unique SQLite head outranks all alternate fragments
+	// in SelectHead. A missing, relative or stale entry must use the full scan.
+	internal static SessionInfo IndexedPreview(string home, DbThread thread, string requestedPath)
 	{
+		string path = TextHelpers.StripExtendedPrefix(thread.RolloutPath);
+		if (string.IsNullOrWhiteSpace(path) || !Path.IsPathRooted(path)) return null;
+		path = Path.GetFullPath(path);
+		bool archived = TextHelpers.IsWithin(path, Path.Combine(home, "archived_sessions"));
+		string root = Path.Combine(home, archived ? "archived_sessions" : "sessions");
+		if (!TextHelpers.IsWithin(path, root) || !RolloutStorage.PlainPath(path).EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase)
+			|| path.Substring(Path.GetPathRoot(path).Length).Contains(":")) return null;
+		path = RolloutStorage.ResolveExistingPath(path);
+		if (TextHelpers.CanonicalPath(path) != TextHelpers.CanonicalPath(requestedPath) || !IsRegularFile(path)) return null;
+		for (var dir = new DirectoryInfo(Path.GetDirectoryName(path)); dir != null; dir = dir.Parent)
+		{
+			if ((dir.Attributes & FileAttributes.ReparsePoint) != 0) return null;
+			if (string.Equals(dir.FullName, root, StringComparison.OrdinalIgnoreCase)) break;
+		}
+		var session = ReadSession(path, root, archived,
+			new Dictionary<string, DbThread> { [NormalizePath(path)] = thread },
+			new Dictionary<string, DbThread> { [thread.Id] = thread }, false, true);
+		return session.MetadataVerified && session.ThreadId == thread.Id ? session : null;
+	}
+
+	public static List<SessionInfo> Scan(string codexHome, bool desktopList = false, bool metadataOnly = false,
+		ConversationStorage.DeletionHeaders deletionHeaders = null, List<DbThread> snapshot = null,
+		Dictionary<string, string> titles = null)
+	{
+		deletionHeaders?.BeginScan();
 		if (string.IsNullOrWhiteSpace(codexHome))
 		{
 			throw new ArgumentException("Codex Home 不能为空。", "codexHome");
@@ -40,43 +68,55 @@ internal static class NativeSessionCatalog
 
 		Dictionary<string, DbThread> indexByPath;
 		Dictionary<string, DbThread> indexById;
-		ReadIndex(home, out indexByPath, out indexById);
-		List<SessionInfo> result = new List<SessionInfo>();
-		AddFolder(home, "sessions", false, indexByPath, indexById, result);
-		AddFolder(home, "archived_sessions", true, indexByPath, indexById, result);
-		return result.OrderByDescending(item => item.UpdatedDate)
-			.ThenBy(item => item.SessionPath, StringComparer.OrdinalIgnoreCase).ToList();
-	}
-
-	private static void AddFolder(string home, string name, bool archived,
-		IDictionary<string, DbThread> indexByPath, IDictionary<string, DbThread> indexById,
-		ICollection<SessionInfo> output)
-	{
-		string root = Path.GetFullPath(Path.Combine(home, name));
-		if (!Directory.Exists(root))
+		ReadIndex(home, out indexByPath, out indexById, snapshot);
+		var cache = desktopList || deletionHeaders?.AllowDiskCache == true ? CodexHeaderCache.Open(home) : null;
+		string activeRoot = Path.Combine(home, "sessions");
+		string archivedRoot = Path.Combine(home, "archived_sessions");
+		string archivedPrefix = archivedRoot + Path.DirectorySeparatorChar;
+		// Only a complete, strict enumeration can also serve as the preview graph.
+		// The normal list may skip inaccessible directories and show fallback rows.
+		string[] paths = (deletionHeaders == null
+			? EnumerateSessionFiles(activeRoot).Concat(EnumerateSessionFiles(archivedRoot))
+			: RolloutStorage.EnumerateStrict(home)).ToArray();
+		// Parsing large session headers dominates the scan. Bound parallelism, keep
+		// results in enumeration order, and never share a serializer between threads.
+		var rows = new SessionInfo[paths.Length];
+		var failures = deletionHeaders == null ? null : new Exception[paths.Length];
+		var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Min(4, Environment.ProcessorCount) };
+		Parallel.For(0, paths.Length, options, i =>
 		{
-			return;
-		}
-		foreach (string path in EnumerateSessionFiles(root))
-		{
+			string path = paths[i];
+			bool archived = path.StartsWith(archivedPrefix, StringComparison.OrdinalIgnoreCase);
+			string root = archived ? archivedRoot : activeRoot;
 			try
 			{
-				output.Add(ReadSession(path, root, archived, indexByPath, indexById));
+				rows[i] = ReadSession(path, root, archived, indexByPath, indexById, desktopList, metadataOnly, deletionHeaders, cache, titles);
 			}
-			catch
+			catch (Exception error)
 			{
+				if (failures != null) { failures[i] = error; return; }
 				// Codex may replace a rollout while it is being scanned. Keep a minimal
 				// entry instead of failing the complete refresh.
 				if (IsRegularFile(path))
 				{
-					output.Add(CreateFallback(path, root, archived, null));
+					rows[i] = CreateFallback(path, root, archived, null);
 				}
 			}
-		}
+		});
+		if (failures != null)
+			foreach (var error in failures)
+				if (error != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw();
+		cache?.Save();
+		var result = rows.Where(item => item != null).OrderByDescending(item => item.UpdatedDate)
+			.ThenBy(item => item.SessionPath, StringComparer.OrdinalIgnoreCase).ToList();
+		deletionHeaders?.CompleteScan(home, paths);
+		return result;
 	}
 
 	private static SessionInfo ReadSession(string path, string root, bool archived,
-		IDictionary<string, DbThread> indexByPath, IDictionary<string, DbThread> indexById)
+		IDictionary<string, DbThread> indexByPath, IDictionary<string, DbThread> indexById,
+		bool desktopList, bool metadataOnly, ConversationStorage.DeletionHeaders deletionHeaders = null, CodexHeaderCache cache = null,
+		Dictionary<string, string> titles = null)
 	{
 		string fullPath = Path.GetFullPath(path);
 		if (!IsRegularFile(fullPath))
@@ -86,18 +126,46 @@ internal static class NativeSessionCatalog
 		DbThread indexedByPath = null;
 		indexByPath.TryGetValue(NormalizePath(fullPath), out indexedByPath);
 		JavaScriptSerializer serializer = JsonSerialization.NewSerializer();
-		Dictionary<string, object> payload;
-		string preview;
-		using (Stream stream = RolloutStorage.OpenRead(fullPath))
-		using (StreamReader reader = new StreamReader(stream, Encoding.UTF8, true, 65536))
+		Dictionary<string, object> payload = null;
+		string preview = string.Empty, threadId = null;
+		DbThread indexed = null;
+		string fileId = IdFromFileName(fullPath);
+		bool Labeled(DbThread row, string id) => !string.IsNullOrWhiteSpace(row?.Title) || row?.IsSubagent == true ||
+			(!string.IsNullOrWhiteSpace(id) && titles?.ContainsKey(id) == true);
+		bool NeedsPreview()
 		{
+			threadId = ResolveThreadId(payload, fileId);
+			indexed = ResolveIndexedThread(indexedByPath, threadId, indexById);
+			// Subagent labels are derived from purpose and parent title below.
+			// Their inherited conversation can contain megabytes of tool output.
+			bool labeled = desktopList && (Labeled(indexed, threadId) ||
+				(payload != null && IsSubagentHeader(payload, serializer)));
+			return !metadataOnly && !labeled;
+		}
+		// For an untitled conversation we usually need the next lines. Verify
+		// the header on that same stream instead of opening the file twice.
+		bool checkDecoded = desktopList && !metadataOnly && !Labeled(indexedByPath, fileId);
+		bool cached = !checkDecoded && cache != null && cache.TryRead(fullPath, deletionHeaders, out payload);
+		if (!cached || NeedsPreview())
+		{
+			using var raw = deletionHeaders != null || (cache != null && !cached)
+				? new ConversationStorage.DeletionHeaders.HeaderInput(fullPath) : null;
+			using var reader = TargetedThreadIndexer.OpenHeaderReader(fullPath, raw);
 			string firstLine = reader.ReadLine();
-			payload = ReadPayload(firstLine, serializer);
-			preview = FindFirstUserMessage(firstLine, reader, serializer);
+			if (!checkDecoded || cache == null || !cache.TryRead(fullPath, deletionHeaders, out payload, raw))
+			{
+				payload = ReadPayload(firstLine, serializer, out bool strictHeader);
+				if (strictHeader && payload != null)
+				{
+					if (cache != null && !cached) cache.Record(fullPath, raw, firstLine, payload, deletionHeaders);
+					else deletionHeaders?.Record(fullPath, raw, firstLine, payload);
+				}
+				else if (deletionHeaders != null)
+					throw new InvalidDataException("会话首行缺少有效的 session_meta：" + fullPath);
+			}
+			if (NeedsPreview()) preview = FindFirstUserMessage(firstLine, reader, serializer);
 		}
 
-		string threadId = ResolveThreadId(payload, IdFromFileName(fullPath));
-		DbThread indexed = ResolveIndexedThread(indexedByPath, threadId, indexById);
 		SessionInfo session = CreateFallback(fullPath, root, archived, indexed, threadId);
 		session.Preview = First(preview, session.Preview);
 		if (payload == null)
@@ -132,6 +200,8 @@ internal static class NativeSessionCatalog
 		session.CreatedAt = First(Value(payload, "timestamp"), session.CreatedAt);
 		session.IsSubagent = isSubagent || session.IsSubagent;
 		session.ParentThreadId = First(parentId, session.ParentThreadId);
+		if (!metadataOnly && session.IsSubagent && !session.Compressed)
+			session.SubagentPurpose = CodexCatalog.ResolveSubagentPurpose(session.Source, fullPath);
 		session.MetadataVerified = true;
 		return session;
 	}
@@ -173,6 +243,7 @@ internal static class NativeSessionCatalog
 
 	private static IEnumerable<string> EnumerateSessionFiles(string root)
 	{
+		if (!Directory.Exists(root)) yield break;
 		Stack<string> pending = new Stack<string>();
 		pending.Push(root);
 		while (pending.Count > 0)
@@ -207,17 +278,42 @@ internal static class NativeSessionCatalog
 		}
 	}
 
-	private static Dictionary<string, object> ReadPayload(string line, JavaScriptSerializer serializer)
+	private static Dictionary<string, object> ReadPayload(string line, JavaScriptSerializer serializer, out bool strictHeader)
 	{
+		strictHeader = false;
 		if (string.IsNullOrWhiteSpace(line)) return null;
 		try
 		{
 			Dictionary<string, object> record = serializer.DeserializeObject(line) as Dictionary<string, object>;
 			if (record == null || !string.Equals(Value(record, "type"), "session_meta", StringComparison.OrdinalIgnoreCase))
 				return null;
+			strictHeader = Value(record, "type") == "session_meta";
 			return record.TryGetValue("payload", out object value) ? value as Dictionary<string, object> : null;
 		}
 		catch { return null; }
+	}
+
+	// Resolving a scope requires every parent edge, but only the selected
+	// conversations (and their display parents) need user-facing text.
+	internal static void LoadOperationTitles(List<ProjectGroup> projects, IEnumerable<SessionInfo> affected, bool includePreviews)
+	{
+		var selected = new HashSet<SessionInfo>(affected);
+		var parentIds = new HashSet<string>(selected.Where(s => s.IsSubagent).Select(s => s.ParentThreadId), StringComparer.OrdinalIgnoreCase);
+		var groups = projects.Where(p => p.Sessions.Any(selected.Contains)).ToList();
+		var needed = groups.SelectMany(p => p.Sessions).Where(s => selected.Contains(s) ||
+			(!s.IsSubagent && parentIds.Contains(s.ThreadId) && string.IsNullOrWhiteSpace(s.Title))).ToList();
+		Parallel.ForEach(needed, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(4, Environment.ProcessorCount) }, session =>
+		{
+			if (includePreviews || (!session.IsSubagent && string.IsNullOrWhiteSpace(session.Title)))
+			{
+				using var input = RolloutStorage.OpenRead(session.SessionPath);
+				using var reader = new StreamReader(input, Encoding.UTF8, true, 16384);
+				session.Preview = FindFirstUserMessage(reader.ReadLine(), reader, JsonSerialization.NewSerializer());
+			}
+			if (session.IsSubagent && !session.Compressed)
+				session.SubagentPurpose = CodexCatalog.ResolveSubagentPurpose(session.Source, session.SessionPath);
+		});
+		foreach (var group in groups) CodexCatalog.ApplySubagentLabels(group);
 	}
 
 	private static string FindFirstUserMessage(string firstLine, StreamReader reader,
@@ -241,6 +337,7 @@ internal static class NativeSessionCatalog
 	private static string ReadUserMessage(string line, JavaScriptSerializer serializer)
 	{
 		if (string.IsNullOrWhiteSpace(line)) return string.Empty;
+		if (!ConversationReader.MayContainUserMessage(line)) return string.Empty;
 		try
 		{
 			Dictionary<string, object> record = serializer.DeserializeObject(line) as Dictionary<string, object>;
@@ -329,6 +426,12 @@ internal static class NativeSessionCatalog
 			StringComparison.OrdinalIgnoreCase) >= 0;
 	}
 
+	private static bool IsSubagentHeader(Dictionary<string, object> payload, JavaScriptSerializer serializer)
+	{
+		payload.TryGetValue("source", out object raw);
+		return IsSubagentSource(Value(payload, "thread_source"), raw, ReadSource(payload, serializer));
+	}
+
 	private static string FindNested(object value, string key)
 	{
 		if (value is Dictionary<string, object> dictionary)
@@ -353,22 +456,27 @@ internal static class NativeSessionCatalog
 	}
 
 	private static void ReadIndex(string home, out Dictionary<string, DbThread> byPath,
-		out Dictionary<string, DbThread> byId)
+		out Dictionary<string, DbThread> byId, List<DbThread> snapshot)
 	{
 		byPath = new Dictionary<string, DbThread>(StringComparer.OrdinalIgnoreCase);
 		byId = new Dictionary<string, DbThread>(StringComparer.OrdinalIgnoreCase);
+		bool supplied = snapshot != null;
 		try
 		{
-			string database = WinSqliteMaintenance.FindActiveDatabase(home);
-			if (string.IsNullOrWhiteSpace(database) || !File.Exists(database)) return;
-			foreach (DbThread thread in WinSqliteReader.ReadThreads(database).Where(x => x != null))
+			if (snapshot == null)
+			{
+				string database = WinSqliteMaintenance.FindActiveDatabase(home);
+				if (string.IsNullOrWhiteSpace(database) || !File.Exists(database)) return;
+				snapshot = WinSqliteReader.ReadThreads(database);
+			}
+			foreach (DbThread thread in snapshot.Where(x => x != null))
 			{
 				string pathKey = NormalizeIndexPath(home, thread.RolloutPath);
 				if (!string.IsNullOrWhiteSpace(pathKey)) byPath[pathKey] = thread;
 				if (!string.IsNullOrWhiteSpace(thread.Id)) byId[thread.Id] = thread;
 			}
 		}
-		catch { }
+		catch when (!supplied) { }
 	}
 
 	private static string NormalizePath(string path)

@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { beforeEach, afterEach, expect, test, vi } from "vitest";
 import {
+  act,
   render,
+  fireEvent,
   screen,
   cleanup,
   waitFor,
@@ -10,6 +12,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import App from "./App";
 import { demoCatalog } from "./demo";
+import { summarizeBackup } from "./unifiedVault";
 import { filterSessions, type Gateway, type Catalog } from "./types";
 beforeEach(() => {
   localStorage.clear();
@@ -50,6 +53,130 @@ function fakeGateway(): Gateway {
     ),
   };
 }
+
+test("large vault keeps offscreen selections through scrolling, filtering and refresh", async () => {
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(
+    function (this: HTMLElement) {
+      return this.hasAttribute("data-index") ? 80 : 600;
+    },
+  );
+  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(800_000);
+  const catalog = demoCatalog("codex");
+  const firstProject = catalog.projects[0];
+  const original = firstProject.sessions[0];
+  firstProject.sessions = Array.from({ length: 10_000 }, (_, i) => ({
+    ...original, id: String(i), title: "Session " + i,
+  }));
+  for (let i = 0; i < 500; i++) {
+    catalog.projects.push({
+      id: "p" + i, path: "/repo/" + i, title: "Project " + i, sessions: [],
+    });
+  }
+  const api: Gateway = {
+    read: vi.fn(async (request) => {
+      if (request.action !== "list") return {} as never;
+      return (request.provider === "codex"
+        ? catalog
+        : { ...demoCatalog(request.provider), projects: [] }) as never;
+    }),
+  };
+  const { container } = render(<App gateway={api} />);
+  const first = await screen.findByLabelText("选择 Session 0");
+  expect(container.querySelectorAll(".session")).toHaveLength(14);
+  expect(container.querySelectorAll(".project").length).toBeLessThan(30);
+  fireEvent.click(first);
+  const list = container.querySelector(".session-list")!;
+  fireEvent.scroll(list, { target: { scrollTop: 400_000 } });
+  const far = await screen.findByLabelText("选择 Session 5000");
+  expect(screen.queryByLabelText("选择 Session 0")).toBeNull();
+  fireEvent.click(far);
+  expect(screen.getByText(/已选 2 条，可备份 2 条/)).toBeTruthy();
+  fireEvent.click(screen.getByLabelText("刷新"));
+  await waitFor(() => expect(list.hasAttribute("inert")).toBe(false));
+  expect(list.scrollTop).toBe(400_000);
+  expect((screen.getByLabelText("选择 Session 5000") as HTMLInputElement).checked).toBe(true);
+  fireEvent.click(screen.getByText("全选"));
+  expect(screen.getByText(/已选 10000 条，可备份 10000 条/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("筛选对话"), { target: { value: "Session 9999" } });
+  expect(screen.getByText(/含 9999 条在当前筛选之外/)).toBeTruthy();
+  expect((screen.getByLabelText("选择 Session 9999") as HTMLInputElement).checked).toBe(true);
+});
+
+test("archiving rereads only the changed source and keeps the other catalogs", async () => {
+  const calls: string[] = [];
+  const api: Gateway = {
+    getTelemetry: vi.fn(),
+    operate: vi.fn(async () => ({ message: "archived" }) as never),
+    read: vi.fn(async (request) => {
+      if (request.action !== "list") return {} as never;
+      const catalog = demoCatalog(request.provider);
+      if (calls.includes(request.provider)) catalog.projects[0].sessions[0].archived = true;
+      calls.push(request.provider);
+      return catalog as never;
+    }),
+  };
+  render(<App gateway={api} />);
+  fireEvent.click(await screen.findByLabelText("选择 Codex 对话管理功能"));
+  expect(calls).toHaveLength(6);
+  fireEvent.click(screen.getByText("归档所选"));
+  fireEvent.click(await screen.findByText("确认执行"));
+  await waitFor(() => expect(screen.queryByLabelText("选择 Codex 对话管理功能")).toBeNull());
+  expect(screen.getByLabelText("选择 OpenCode 对话管理功能")).toBeTruthy();
+  expect(calls.slice(6)).toEqual(["codex"]);
+  expect(api.getTelemetry).not.toHaveBeenCalled();
+});
+
+test("first catalog can preview fast sources, but bulk actions wait for all sources", async () => {
+  let finish!: (catalog: Catalog) => void;
+  const slow = new Promise<Catalog>((resolve) => { finish = resolve; });
+  const api: Gateway = {
+    read: vi.fn(async (request) => {
+      if (request.action === "preview") {
+        return { messages: [], total: 0, nextOffset: 0, hasMore: false } as never;
+      }
+      if (request.action !== "list") return {} as never;
+      return (request.provider === "codex" ? await slow : demoCatalog(request.provider)) as never;
+    }),
+  };
+  render(<App gateway={api} />);
+  const fast = await screen.findByText("OpenCode 对话管理功能");
+  expect(screen.queryByText("Codex 对话管理功能")).toBeNull();
+  expect((screen.getByText("全选") as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByLabelText("选择 OpenCode 对话管理功能") as HTMLInputElement).disabled).toBe(true);
+  expect(api.read).toHaveBeenCalledTimes(6);
+  fireEvent.click(fast);
+  expect(api.read).toHaveBeenLastCalledWith(expect.objectContaining({
+    action: "preview", provider: "opencode", id: "main-demo", sessionPath: "opencode.db",
+  }));
+  await act(async () => finish(demoCatalog("codex")));
+  expect(screen.getByText("Codex 对话管理功能")).toBeTruthy();
+  expect((screen.getByText("全选") as HTMLButtonElement).disabled).toBe(false);
+  expect(screen.getByRole("dialog", { name: "OpenCode 对话管理功能" })).toBeTruthy();
+});
+
+test("changing data sources clears the previous vault while new reads are pending", async () => {
+  const { rerender } = render(<App gateway={fakeGateway()} />);
+  await screen.findByLabelText("选择 Codex 对话管理功能");
+  const next: Gateway = { read: () => new Promise(() => {}) };
+  rerender(<App gateway={next} />);
+  expect(screen.queryByLabelText("选择 Codex 对话管理功能")).toBeNull();
+  expect(screen.queryByText("演示项目")).toBeNull();
+});
+
+test("backup counts nested subagents across projects once, including cyclic parent links", () => {
+  const catalog = demoCatalog("codex");
+  const original = catalog.projects[0].sessions[0];
+  catalog.projects[0].sessions = [{ ...original, id: "root", parentId: "9999" }];
+  catalog.projects[1].sessions = Array.from({ length: 10_000 }, (_, i) => ({
+    ...original, id: String(i), parentId: i ? String(i - 1) : "root", subagent: true,
+  })).reverse();
+  const roots = new Set(["root"]);
+  expect(summarizeBackup(catalog, roots, [], false, true))
+    .toMatchObject({ main: 1, sub: 10_000, bytes: original.bytes * 10_001 });
+  expect(summarizeBackup(catalog, roots, [], false, false)).toMatchObject({ main: 1, sub: 0 });
+  expect(summarizeBackup(catalog, roots, ["demo-project"], true, true))
+    .toMatchObject({ main: 1, sub: 0 });
+});
 test("archive, subagent, ID and path filters retain original grouping", () => {
   const sessions = demoCatalog("codex").projects[0].sessions;
   expect(filterSessions(sessions, "main", "archived", "")).toHaveLength(1);
@@ -138,6 +265,30 @@ test("preview treats conversation content as text and exposes no write command",
   ).toBe(true);
   await user.click(screen.getByRole("button", { name: "关闭预览" }));
   expect(document.querySelector(".preview-dialog[open]")).toBeNull();
+});
+
+test("only later transcript pages omit navigation and retain all source identity fields", async () => {
+  const pages: import("./types").ReadRequest[] = [];
+  const api: Gateway = {
+    read: vi.fn(async (request) => {
+      if (request.action === "list") return demoCatalog(request.provider) as never;
+      if (request.action !== "preview") return {} as never;
+      pages.push(request);
+      const offset = request.offset ?? 0;
+      return {
+        revision: "stable", total: 40, hasMore: offset === 0, nextOffset: offset + 20,
+        messages: Array.from({ length: 20 }, (_, i) => ({
+          role: "user", time: "", text: "message " + (offset + i), truncated: false,
+        })),
+        navigation: offset ? undefined : [{ index: 28, number: 29, question: "Q", answer: "A" }],
+      } as never;
+    }),
+  };
+  render(<App gateway={api} />);
+  fireEvent.click(await screen.findByText("Codex 对话管理功能"));
+  fireEvent.click(await screen.findByLabelText("跳转用户消息 29"));
+  expect(pages[0].omitNavigation).toBeUndefined();
+  expect(pages[1]).toEqual({ ...pages[0], offset: 20, omitNavigation: true });
 });
 
 test("Antigravity restores the provider preference, routes previews and shows its own data folder", async () => {

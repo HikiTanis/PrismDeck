@@ -86,110 +86,107 @@ internal static class ExactBundleWriter
 		Directory.CreateDirectory(snapshotDirectory);
 		try
 		{
-			List<BundleSession> manifestSessions = new List<BundleSession>();
-			Dictionary<string, string> bundleSources = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-			int index = 0;
-			foreach (SessionInfo session in sessions)
-			{
-				index++;
-				progress?.Invoke(index, sessions.Count, session);
-				string sourcePath = sourceById[session.ThreadId];
-				string bundleFileName = StandaloneFileName(sourcePath, session.ThreadId);
-				bool segmentName = !string.Equals(bundleFileName, Path.GetFileName(RolloutStorage.PlainPath(sourcePath)), StringComparison.OrdinalIgnoreCase);
-				string snapshotPath = Path.Combine(snapshotDirectory, index.ToString("D4", CultureInfo.InvariantCulture) + "-" + session.ThreadId + ".jsonl");
-				var history = CodexRolloutHistory.Resolve(codexHome, sourcePath, session.ThreadId);
-				if (history.IsContinuation)
-				{
-					history.WriteStandalone(snapshotPath);
-				}
-				else if (RolloutStorage.IsCompressed(sourcePath))
-				{
-					string compressedSnapshot = snapshotPath + ".zst";
-					CopyConsistentSnapshot(sourcePath, compressedSnapshot);
-					RolloutStorage.DecodeFile(compressedSnapshot, snapshotPath);
-				}
-				else CopyConsistentSnapshot(sourcePath, snapshotPath);
-				ValidateEmbeddedThreadId(snapshotPath, session.ThreadId, sourcePath, segmentName);
-
-				string relativePath = session.RelativePath;
-				if (string.IsNullOrWhiteSpace(relativePath))
-				{
-					relativePath = DeriveRelativePath(sourcePath, codexHome);
-				}
-				relativePath = NormalizeBundleRelativePath(RolloutStorage.PlainPath(relativePath));
-				if (segmentName)
-				{
-					// A standalone export retains the thread identity, not the physical page ID.
-					relativePath = relativePath.Substring(0, relativePath.LastIndexOf('/') + 1) + bundleFileName;
-				}
-				string prefix = session.Archived ? "archived_sessions/" : "sessions/";
-				string bundlePath = prefix + relativePath;
-				if (bundleSources.ContainsKey(bundlePath))
-				{
-					bundlePath = prefix + DateTime.Now.ToString("yyyy/MM/dd/", CultureInfo.InvariantCulture) + session.ThreadId + "-" + Path.GetFileName(RolloutStorage.PlainPath(sourcePath));
-				}
-				if (bundleSources.ContainsKey(bundlePath))
-				{
-					throw new InvalidDataException("多个 rollout 文件生成了相同的包内路径，已取消备份：" + bundlePath);
-				}
-
-				FileInfo snapshotInfo = new FileInfo(snapshotPath);
-				FileInfo sourceInfo = new FileInfo(sourcePath);
-				string sha = Sha256File(snapshotPath);
-				manifestSessions.Add(new BundleSession
-				{
-					thread_id = session.ThreadId,
-					origin_thread_id = string.IsNullOrWhiteSpace(session.OriginThreadId) ? session.ThreadId : session.OriginThreadId,
-					original_path = TextHelpers.StripExtendedPrefix(sourcePath),
-					bundle_path = bundlePath,
-					original_cwd = session.Cwd,
-					preview = TextHelpers.CleanLine(session.Preview, 240, session.DisplayTitle),
-					first_user_message = session.DisplayTitle,
-					created_at = NormalizeUtc(session.CreatedAt, sourceInfo.CreationTimeUtc),
-					updated_at = session.UpdatedDate == DateTime.MinValue
-						? sourceInfo.LastWriteTimeUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture)
-						: session.UpdatedDate.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
-					source = FriendlyManifestSource(session.Source),
-					model_provider = string.IsNullOrWhiteSpace(session.ModelProvider) ? "openai" : session.ModelProvider,
-					archived = session.Archived,
-					compressed = false,
-					size_bytes = snapshotInfo.Length,
-					sha256 = sha
-				});
-				bundleSources.Add(bundlePath, snapshotPath);
-			}
-
-			BundleManifest manifest = new BundleManifest
-			{
-				format_version = "codex-sync-bundle-v1",
-				created_at = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
-				created_by_device = Environment.MachineName,
-				source_os = "windows",
-				source_codex_home = codexHome,
-				codex_version = sessions.Select(x => x.CliVersion).FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)) ?? string.Empty,
-				sessions = manifestSessions
-			};
-			string manifestPath = Path.Combine(snapshotDirectory, "manifest.json");
-			File.WriteAllText(manifestPath, JsonSerialization.NewSerializer().Serialize(manifest), new UTF8Encoding(false));
-			Dictionary<string, string> checksums = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-			{
-				{ "manifest.json", Sha256File(manifestPath) }
-			};
-			foreach (BundleSession manifestSession in manifestSessions)
-			{
-				checksums.Add(manifestSession.bundle_path, manifestSession.sha256);
-			}
-			string checksumsPath = Path.Combine(snapshotDirectory, "checksums.json");
-			File.WriteAllText(checksumsPath, JsonSerialization.NewSerializer().Serialize(checksums), new UTF8Encoding(false));
-
 			Directory.CreateDirectory(outputDirectory);
 			temporaryOutputPath = CreateTemporaryOutputPath(outputDirectory, Path.GetFileName(fullOutputPath), idBySource.Keys);
 			using (ZipArchive destination = ZipFile.Open(temporaryOutputPath, ZipArchiveMode.Create))
 			{
-				foreach (KeyValuePair<string, string> entry in bundleSources)
+				List<BundleSession> manifestSessions = new List<BundleSession>();
+				var bundlePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+				int index = 0;
+				foreach (SessionInfo session in sessions)
 				{
-					destination.CreateEntryFromFile(entry.Value, entry.Key, CompressionLevel.Optimal);
+					index++;
+					progress?.Invoke(index, sessions.Count, session);
+					string sourcePath = sourceById[session.ThreadId];
+					string bundleFileName = StandaloneFileName(sourcePath, session.ThreadId);
+					bool segmentName = !string.Equals(bundleFileName, Path.GetFileName(RolloutStorage.PlainPath(sourcePath)), StringComparison.OrdinalIgnoreCase);
+					string snapshotPath = Path.Combine(snapshotDirectory, index.ToString("D4", CultureInfo.InvariantCulture) + "-" + session.ThreadId + ".jsonl");
+					var history = CodexRolloutHistory.Resolve(codexHome, sourcePath, session.ThreadId);
+					if (history.IsContinuation)
+					{
+						history.WriteStandalone(snapshotPath);
+					}
+					else if (RolloutStorage.IsCompressed(sourcePath))
+					{
+						string compressedSnapshot = snapshotPath + ".zst";
+						CopyConsistentSnapshot(sourcePath, compressedSnapshot);
+						RolloutStorage.DecodeFile(compressedSnapshot, snapshotPath);
+						TryDeleteFile(compressedSnapshot);
+					}
+					else CopyConsistentSnapshot(sourcePath, snapshotPath);
+					ValidateEmbeddedThreadId(snapshotPath, session.ThreadId, sourcePath, segmentName);
+
+					string relativePath = session.RelativePath;
+					if (string.IsNullOrWhiteSpace(relativePath))
+					{
+						relativePath = DeriveRelativePath(sourcePath, codexHome);
+					}
+					relativePath = NormalizeBundleRelativePath(RolloutStorage.PlainPath(relativePath));
+					if (segmentName)
+					{
+						// A standalone export retains the thread identity, not the physical page ID.
+						relativePath = relativePath.Substring(0, relativePath.LastIndexOf('/') + 1) + bundleFileName;
+					}
+					string prefix = session.Archived ? "archived_sessions/" : "sessions/";
+					string bundlePath = prefix + relativePath;
+					if (bundlePaths.Contains(bundlePath))
+					{
+						bundlePath = prefix + DateTime.Now.ToString("yyyy/MM/dd/", CultureInfo.InvariantCulture) + session.ThreadId + "-" + Path.GetFileName(RolloutStorage.PlainPath(sourcePath));
+					}
+					if (bundlePaths.Contains(bundlePath))
+					{
+						throw new InvalidDataException("多个 rollout 文件生成了相同的包内路径，已取消备份：" + bundlePath);
+					}
+
+					FileInfo snapshotInfo = new FileInfo(snapshotPath);
+					FileInfo sourceInfo = new FileInfo(sourcePath);
+					string sha = AppendSnapshot(destination, bundlePath, snapshotPath);
+					manifestSessions.Add(new BundleSession
+					{
+						thread_id = session.ThreadId,
+						origin_thread_id = string.IsNullOrWhiteSpace(session.OriginThreadId) ? session.ThreadId : session.OriginThreadId,
+						original_path = TextHelpers.StripExtendedPrefix(sourcePath),
+						bundle_path = bundlePath,
+						original_cwd = session.Cwd,
+						preview = TextHelpers.CleanLine(session.Preview, 240, session.DisplayTitle),
+						first_user_message = session.DisplayTitle,
+						created_at = NormalizeUtc(session.CreatedAt, sourceInfo.CreationTimeUtc),
+						updated_at = session.UpdatedDate == DateTime.MinValue
+							? sourceInfo.LastWriteTimeUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture)
+							: session.UpdatedDate.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
+						source = FriendlyManifestSource(session.Source),
+						model_provider = string.IsNullOrWhiteSpace(session.ModelProvider) ? "openai" : session.ModelProvider,
+						archived = session.Archived,
+						compressed = false,
+						size_bytes = snapshotInfo.Length,
+						sha256 = sha
+					});
+					bundlePaths.Add(bundlePath);
+					TryDeleteFile(snapshotPath);
 				}
+
+				BundleManifest manifest = new BundleManifest
+				{
+					format_version = "codex-sync-bundle-v1",
+					created_at = DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture),
+					created_by_device = Environment.MachineName,
+					source_os = "windows",
+					source_codex_home = codexHome,
+					codex_version = sessions.Select(x => x.CliVersion).FirstOrDefault(x => !string.IsNullOrWhiteSpace(x)) ?? string.Empty,
+					sessions = manifestSessions
+				};
+				string manifestPath = Path.Combine(snapshotDirectory, "manifest.json");
+				File.WriteAllText(manifestPath, JsonSerialization.NewSerializer().Serialize(manifest), new UTF8Encoding(false));
+				Dictionary<string, string> checksums = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+				{
+					{ "manifest.json", Sha256File(manifestPath) }
+				};
+				foreach (BundleSession manifestSession in manifestSessions)
+				{
+					checksums.Add(manifestSession.bundle_path, manifestSession.sha256);
+				}
+				string checksumsPath = Path.Combine(snapshotDirectory, "checksums.json");
+				File.WriteAllText(checksumsPath, JsonSerialization.NewSerializer().Serialize(checksums), new UTF8Encoding(false));
 				destination.CreateEntryFromFile(manifestPath, "manifest.json", CompressionLevel.Optimal);
 				destination.CreateEntryFromFile(checksumsPath, "checksums.json", CompressionLevel.Optimal);
 			}
@@ -419,6 +416,18 @@ internal static class ExactBundleWriter
 			return result.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'");
 		}
 		return fallbackUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'");
+	}
+
+	// Hash the exact bytes written to the ZIP. Only one decoded rollout needs
+	// temporary storage at a time, even for a multi-project backup.
+	private static string AppendSnapshot(ZipArchive archive, string name, string snapshot)
+	{
+		using var sha = SHA256.Create();
+		using var source = new FileStream(snapshot, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan);
+		using var hashed = new CryptoStream(source, sha, CryptoStreamMode.Read);
+		using var entry = archive.CreateEntry(name, CompressionLevel.Optimal).Open();
+		hashed.CopyTo(entry, 65536);
+		return BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
 	}
 
 	private static string Sha256File(string path)

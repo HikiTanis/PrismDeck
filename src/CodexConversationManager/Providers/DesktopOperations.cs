@@ -60,15 +60,18 @@ internal static class DesktopOperations
                 return Message(diagnostic);
             }
         }
+        var headers = !BackendContext.IsDsh && (request.action == "planDelete" || request.action == "delete")
+            ? new ConversationStorage.DeletionHeaders { AllowDiskCache = request.action == "planDelete" } : null;
         List<ProjectGroup> projects = BackendContext.IsDsh
-            ? DshService.ToProjects(DshService.Call<DshScan>(new { action = "scan", home }))
-            : CodexCatalog.Build(NativeSessionCatalog.Scan(home), home).Projects;
+            ? DshService.ToProjects(DshService.Call<DshScan>(new { action = "scan", home, includeTrash = false }))
+            : CodexCatalog.ScanDesktop(home, deletionHeaders: headers).Projects;
         var all = projects.SelectMany(p => p.Sessions).ToList();
         var selected = new List<SessionInfo>();
+        var byId = all.ToLookup(s => s.ThreadId, StringComparer.OrdinalIgnoreCase);
         foreach (string id in (request.ids ?? new string[0]).Distinct(StringComparer.OrdinalIgnoreCase)) {
-            var matches = all.Where(s => string.Equals(s.ThreadId, id, StringComparison.OrdinalIgnoreCase)).ToList();
-            if (matches.Count != 1) throw new InvalidOperationException("Conversation is missing or ambiguous. Refresh: " + id);
-            selected.Add(matches[0]);
+            var matches = byId[id];
+            if (matches.Count() != 1) throw new InvalidOperationException("Conversation is missing or ambiguous. Refresh: " + id);
+            selected.Add(matches.First());
         }
         if (request.action == "backup" && (request.projectIds?.Length ?? 0) > 0) {
             foreach (string id in request.projectIds.Distinct()) {
@@ -79,11 +82,14 @@ internal static class DesktopOperations
             selected = selected.Distinct().ToList();
         }
         if (selected.Count == 0) throw new InvalidOperationException("Select conversations first.");
+        var children = all.ToLookup(s => s.ParentThreadId, StringComparer.OrdinalIgnoreCase);
         if (request.action == "backup") {
             if (request.includeDescendants) {
-                selected = selected.SelectMany(s => Closure(s, all)).Distinct().ToList();
+                selected = selected.SelectMany(s => Closure(s, children)).Distinct().ToList();
             }
-            DesktopPackages.Create(projects.Where(p => p.Sessions.Any(selected.Contains)).ToList(), selected, request.includeFiles, request.output);
+            var included = new HashSet<SessionInfo>(selected);
+            if (!BackendContext.IsDsh) NativeSessionCatalog.LoadOperationTitles(projects, selected, includePreviews: true);
+            DesktopPackages.Create(projects.Where(p => p.Sessions.Any(included.Contains)).ToList(), selected, request.includeFiles, request.output);
             int subCount = selected.Count(s => s.IsSubagent);
             return new { message = L("备份已保存：", "Backup saved: ") + request.output, count = selected.Count, subagentCount = subCount };
         }
@@ -95,10 +101,13 @@ internal static class DesktopOperations
             DshService.Call<DshChange>(new { action = "change", home, ids, operation = request.action, plan.token });
             return Message(L("归档状态已更新。", "Archive state updated."));
         }
-        var closures = selected.ToDictionary(s => s, s => Closure(s, all));
-        var roots = selected.Where(s => !selected.Any(other => other != s && closures[other].Contains(s))).ToList();
+        var closures = selected.ToDictionary(s => s, s => Closure(s, children));
+        var descendants = new HashSet<SessionInfo>(closures.Values.SelectMany(group => group.Skip(1)));
+        var roots = selected.Where(s => !descendants.Contains(s)).ToList();
         if (roots.Count == 0) throw new InvalidDataException("Cyclic conversation ancestry. Repair the source data first.");
         var affected = roots.SelectMany(s => closures[s]).Distinct().ToList();
+        if (!BackendContext.IsDsh) NativeSessionCatalog.LoadOperationTitles(projects, affected,
+            includePreviews: request.action == "delete" && !request.permanent);
         bool batchDelete = request.batch || selected.Count > 1;
         var modeProject = ProjectMode(request.projectMode);
         var paths = modeProject == ProjectDeleteMode.None ? new List<string>() : roots.Select(s => {
@@ -107,18 +116,27 @@ internal static class DesktopOperations
         }).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         if (modeProject != ProjectDeleteMode.None && batchDelete) {
             var batchPaths = new List<string>();
-            foreach (var project in projects.Where(p => p.Sessions.Any(selected.Contains))) {
-                var scope = MainWindowController.BuildBatchProjectDeleteScope(project, selected.Where(project.Sessions.Contains), projects);
+            var selectedSet = new HashSet<SessionInfo>(selected);
+            foreach (var project in projects.Where(p => p.Sessions.Any(selectedSet.Contains))) {
+                var scope = MainWindowController.BuildBatchProjectDeleteScope(project, project.Sessions.Where(selectedSet.Contains), projects);
                 if (!string.IsNullOrWhiteSpace(scope.AvailabilityBlockReason)) throw new InvalidOperationException(scope.AvailabilityBlockReason);
                 if (!scope.AllMainConversationsSelected) throw new InvalidOperationException(L("只有选中该目录关联的全部主对话后，才能批量处理项目目录。", "Select every related main conversation before processing the project folder in a batch."));
                 batchPaths.Add(ProviderStorage.ValidateProjectPath(scope.ProjectPath));
             }
             paths = batchPaths.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         }
-        var remainingSessions = all.Where(s => !affected.Contains(s) && paths.Any(p => !string.IsNullOrWhiteSpace(s.Cwd) && TextHelpers.IsWithin(s.Cwd, p))).ToList();
+        var affectedSet = new HashSet<SessionInfo>(affected);
+        var remainingSessions = all.Where(s => !affectedSet.Contains(s) && paths.Any(p => !string.IsNullOrWhiteSpace(s.Cwd) && TextHelpers.IsWithin(s.Cwd, p))).ToList();
         var deletionFiles = BackendContext.IsDsh ? affected.Select(s => s.SessionPath).ToList() :
-            roots.SelectMany(root => ConversationStorage.PreviewDeletionFiles(root, closures[root])).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        string fileFingerprint = string.Join("\n", deletionFiles.OrderBy(path => path, StringComparer.OrdinalIgnoreCase).Select(path => path + "|" + ProjectPayloadService.Sha256File(path)));
+            ConversationStorage.PreviewBatchDeletionFiles(roots, closures, headers);
+        var sortedFiles = deletionFiles.OrderBy(path => path, StringComparer.OrdinalIgnoreCase).ToArray();
+        var digests = new string[sortedFiles.Length];
+        System.Threading.Tasks.Parallel.For(0, sortedFiles.Length,
+            new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = Math.Min(3, Environment.ProcessorCount) },
+            i => digests[i] = ProjectPayloadService.Sha256File(sortedFiles[i]));
+        if (headers != null)
+            for (int i = 0; i < sortedFiles.Length; i++) headers.ReviewContent(sortedFiles[i], digests[i]);
+        string fileFingerprint = string.Join("\n", sortedFiles.Select((path, i) => path + "|" + digests[i]));
         string fingerprint = Hash(fileFingerprint + "\n" + home + "\n" + batchDelete + "\n" + request.permanent + "\n" + modeProject + "\n" + string.Join("\n", paths.OrderBy(p => p)) + "\n" + string.Join("\n", remainingSessions.OrderBy(s => s.ThreadId).Select(s => s.ThreadId + "|" + s.Cwd)) + "\n" + string.Join("\n", affected.OrderBy(s => s.ThreadId).Select(s => {
             var info = new FileInfo(s.SessionPath);
             return s.ThreadId + "|" + s.ParentThreadId + "|" + s.SessionPath + "|" + (info.Exists ? info.Length + "|" + info.LastWriteTimeUtc.Ticks : "missing");
@@ -133,9 +151,13 @@ internal static class DesktopOperations
         var projectByRoot = roots.ToDictionary(s => s, s => batchDelete ? paths.FirstOrDefault(p => TextHelpers.IsWithin(s.Cwd, p)) ?? s.Cwd : s.Cwd);
         try {
             var results = new List<DeletedSessionResult>();
-            foreach (var root in roots) {
-                results.Add(request.permanent ? ProviderStorage.DeletePermanently(root, closures[root]) : ProviderStorage.MoveToTrash(root, projectByRoot[root], closures[root]));
-                completed.Add(root.DisplayTitle);
+            using (var batch = BackendContext.IsDsh ? null : CodexAppServerThreadDeletion.OpenBatch(home, roots.Select(s => s.ThreadId))) {
+                foreach (var root in roots) {
+                    results.Add(request.permanent
+                        ? ProviderStorage.DeletePermanently(root, closures[root], headers, batch)
+                        : ProviderStorage.MoveToTrash(root, projectByRoot[root], closures[root], headers, batch));
+                    completed.Add(root.DisplayTitle);
+                }
             }
             foreach (string path in paths) {
                 ProviderStorage.DeleteProject(path, modeProject);
@@ -149,12 +171,12 @@ internal static class DesktopOperations
         return new { message = L("已处理 " + affected.Count + " 条对话。", "Deleted " + affected.Count + " conversation(s)."), affectedIds = affected.Select(s => s.ThreadId).ToArray() };
     }
 
-    private static List<SessionInfo> Closure(SessionInfo root, List<SessionInfo> all)
+    private static List<SessionInfo> Closure(SessionInfo root, ILookup<string, SessionInfo> children)
     {
         var result = new List<SessionInfo> { root };
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { root.ThreadId };
         for (int i = 0; i < result.Count; i++)
-            foreach (var child in all.Where(s => string.Equals(s.ParentThreadId, result[i].ThreadId, StringComparison.OrdinalIgnoreCase)))
+            foreach (var child in children[result[i].ThreadId])
                 if (visited.Add(child.ThreadId)) result.Add(child);
         return result;
     }

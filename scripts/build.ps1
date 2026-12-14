@@ -16,7 +16,7 @@ if ($sdks) {
     $framework = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319'
     $output = Join-Path $source "bin/$Configuration/net48"
     New-Item -ItemType Directory -Path $output -Force | Out-Null
-    $refs = @('System.dll','System.Core.dll','System.Web.dll','System.Web.Extensions.dll','System.Xaml.dll','System.Windows.Forms.dll','System.IO.Compression.dll','System.IO.Compression.FileSystem.dll','Microsoft.VisualBasic.dll','WPF/WindowsBase.dll','WPF/PresentationCore.dll','WPF/PresentationFramework.dll')
+    $refs = @('System.dll','System.Core.dll','System.Security.dll','System.Web.dll','System.Web.Extensions.dll','System.Xaml.dll','System.Windows.Forms.dll','System.IO.Compression.dll','System.IO.Compression.FileSystem.dll','Microsoft.VisualBasic.dll','WPF/WindowsBase.dll','WPF/PresentationCore.dll','WPF/PresentationFramework.dll')
     $arguments = @('/nologo','/target:winexe','/platform:x64','/langversion:12','/unsafe+','/optimize+','/utf8output','/main:CodexConversationManager.Program',"/win32icon:$source/assets/app-icon.ico","/out:$output/CodexConversationManager.exe")
     $arguments += $refs | ForEach-Object { '/reference:' + (Join-Path $framework $_) }
     # The compiler-only path uses the same pinned packages as the SDK build.

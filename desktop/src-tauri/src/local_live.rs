@@ -22,6 +22,10 @@ const AGENT_RECENT_MS: i64 = 10 * 60 * 1_000;
 const PHASE_STALE_MS: i64 = 5 * 60 * 1_000;
 const MAX_RESPONSE_DURATION_MS: i64 = 15 * 60 * 1_000;
 const MIN_RESPONSE_DURATION_MS: i64 = 500;
+const ACTIVE_TICK: Duration = Duration::from_millis(200);
+const FILE_POLL: Duration = Duration::from_secs(1);
+const AGY_READ_INTERVAL: Duration = Duration::from_millis(250);
+const OPENCODE_READ_INTERVAL: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LivePhase {
@@ -55,6 +59,7 @@ impl TimedResponse {
 #[derive(Default)]
 struct Turn {
     id: Option<String>,
+    claude_sidechain: bool,
     title: Option<String>,
     model: Option<String>,
     start: Option<i64>,
@@ -95,6 +100,10 @@ impl Turn {
 
     fn prune(&mut self, now: i64) {
         let cutoff = now - RETENTION_MS;
+        // A long-lived Claude session may stream multiple updates per message.
+        // The dedup map should expire with the responses it belongs to.
+        self.claude_seen
+            .retain(|_, (_, first, _)| first.is_some_and(|at| at >= cutoff));
         if self.responses.iter().any(|r| r.end_ms < cutoff) {
             self.responses.retain(|r| r.end_ms >= cutoff);
             self.response_pos.clear();
@@ -102,6 +111,12 @@ impl Turn {
                 self.response_pos.insert(r.key.clone(), idx);
             }
         }
+    }
+
+    fn active_phase(&self, now: i64) -> bool {
+        !matches!(self.phase, LivePhase::Idle)
+            && self.last_line_ms > 0
+            && now.saturating_sub(self.last_line_ms) <= PHASE_STALE_MS
     }
 
     fn record(&mut self, provider: &str, v: &Value) {
@@ -128,6 +143,9 @@ impl Turn {
         });
         if provider == "codex" && !self.scope.accepts(v, at) {
             return;
+        }
+        if provider == "claude-code" {
+            self.claude_sidechain |= v["isSidechain"].as_bool() == Some(true);
         }
         if let Some(id) = v["sessionId"]
             .as_str()
@@ -536,30 +554,33 @@ struct Cursor {
 }
 
 impl Cursor {
-    fn refresh(&mut self, source: &str, path: &Path, now: i64) -> Option<()> {
-        if source == "antigravity" && path.extension().is_some_and(|e| e == "db") {
-            let meta = fs::metadata(path).ok()?;
-            let stamp = (meta.modified().ok()?, meta.len());
+    fn refresh(&mut self, source: &str, path: &Path, now: i64, poll: bool) -> Option<()> {
+        // A write to another session (or a 200ms display tick) needs no filesystem work.
+        if !poll && !self.dirty {
+            return None;
+        }
+        let is_db = source == "antigravity" && path.extension().is_some_and(|e| e == "db");
+        if is_db && self.last_db_read.is_some_and(|t| t.elapsed() < AGY_READ_INTERVAL) {
+            // Keep the notification pending, including writes with identical WAL stamps.
+            return None;
+        }
+        let dirty = std::mem::take(&mut self.dirty);
+        let meta = fs::metadata(path).ok()?;
+        let stamp = (meta.modified().ok()?, meta.len());
+        if is_db {
             let wal = fs::metadata(path.with_extension("db-wal"))
                 .ok()
                 .and_then(|m| Some((m.modified().ok()?, m.len())));
-            let is_active_phase = !matches!(self.turn.phase, LivePhase::Idle)
-                && self.turn.last_line_ms > 0
-                && now.saturating_sub(self.turn.last_line_ms) <= PHASE_STALE_MS;
             let unchanged = self.stamp == Some(stamp) && self.wal_stamp == wal;
-            if unchanged && !self.dirty && !is_active_phase {
+            if unchanged && !dirty && !self.turn.active_phase(now) {
                 return None;
             }
-            // Throttle continuous WAL writes to at most once every 250ms per DB.
-            if self
-                .last_db_read
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
-            {
-                return None;
-            }
-            self.dirty = false;
             self.last_db_read = Some(Instant::now());
-            let db_state = antigravity_models::read_live_db_state(path, now - RETENTION_MS).ok()?;
+            let Ok(db_state) = antigravity_models::read_live_db_state(path, now - RETENTION_MS) else {
+                // Retry a transient read failure on the fallback sweep, even for equal stamps.
+                self.stamp = None;
+                return None;
+            };
             self.turn.id = Some(db_state.session_id);
             if db_state.latest_model.is_some() {
                 self.turn.model = db_state.latest_model;
@@ -587,12 +608,9 @@ impl Cursor {
             return Some(());
         }
 
-        let meta = fs::metadata(path).ok()?;
-        let stamp = (meta.modified().ok()?, meta.len());
-        if self.stamp == Some(stamp) && !self.dirty {
+        if self.stamp == Some(stamp) && !dirty {
             return None;
         }
-        self.dirty = false;
         let mut file = File::open(path).ok()?;
         if (source == "dsh" && path.extension().is_some_and(|e| e == "zstd"))
             || (source == "codex" && path.extension().is_some_and(|e| e == "zst"))
@@ -651,6 +669,10 @@ impl Cursor {
                 }
             }
         }
+        if source == "claude-code" {
+            let raw = self.turn.id.as_deref().map(crate::native_export::claude_raw_session_id).unwrap_or("");
+            self.turn.id = Some(crate::harnesses::claude_identity(path, raw, self.turn.claude_sidechain, None).0);
+        }
         if source == "antigravity" {
             let id = path.ancestors().nth(3)?.file_name()?.to_str()?.to_owned();
             self.turn.id = Some(id);
@@ -667,9 +689,18 @@ fn overlap_ms(a_start: i64, a_end: i64, b_start: i64, b_end: i64) -> i64 {
 }
 
 fn avg_speed_from<'a>(iter: impl Iterator<Item = &'a TimedResponse>, limit: usize) -> Option<f64> {
-    let mut rows: Vec<&TimedResponse> = iter.collect();
-    rows.sort_by(|a, b| b.end_ms.cmp(&a.end_ms));
-    rows.truncate(limit);
+    // Only 3 or 10 samples contribute. Keep a stable shortlist instead of sorting
+    // the entire 30-minute history on every active tick.
+    let mut rows: Vec<&TimedResponse> = Vec::with_capacity(limit);
+    for row in iter {
+        let pos = rows.partition_point(|prev| prev.end_ms >= row.end_ms);
+        if pos < limit {
+            if rows.len() == limit {
+                rows.pop();
+            }
+            rows.insert(pos, row);
+        }
+    }
     let out: u128 = rows.iter().map(|r| u128::from(r.output_tokens)).sum();
     let ms: u128 = rows.iter().map(|r| r.duration_ms() as u128).sum();
     (out > 0 && ms > 0).then(|| out as f64 * 1000.0 / ms as f64)
@@ -679,6 +710,15 @@ fn avg_speed_from<'a>(iter: impl Iterator<Item = &'a TimedResponse>, limit: usiz
 fn evaluate_live_snapshot(agents: &[(&str, &Turn)], now: i64) -> Option<LiveSpeedState> {
     let win_start = now - WINDOW_MS;
     let win_sec = WINDOW_MS as f64 / 1000.0;
+
+    // Keep history for estimates, but skip the global hash set and per-agent allocations
+    // if no phase or response can contribute to the current window.
+    if !agents.iter().any(|(_, t)| {
+        t.active_phase(now)
+            || t.responses.iter().any(|r| r.end_ms > win_start && r.end_ms <= now + 2_000)
+    }) {
+        return None;
+    }
 
     // 1. Collect globally deduped responses (newest-owning file wins deterministically).
     let mut seen_keys = HashSet::<&str>::new();
@@ -747,12 +787,11 @@ fn evaluate_live_snapshot(agents: &[(&str, &Turn)], now: i64) -> Option<LiveSpee
             }
         }
 
-        let fresh = turn.last_line_ms > 0 && now.saturating_sub(turn.last_line_ms) <= PHASE_STALE_MS;
         let mut a_estimated = 0.0f64;
         let mut tool_name = None;
         let mut is_active_agent = a_measured > 0.0;
 
-        if fresh {
+        if turn.active_phase(now) {
             match &turn.phase {
                 LivePhase::Generating { start_ms } => {
                     generating_count += 1;
@@ -912,8 +951,8 @@ fn monitor(
     home_for: impl Fn(&str) -> PathBuf,
     publish: impl Fn(LiveSpeedState),
 ) {
-    let mut files: HashMap<(&str, PathBuf), Cursor> = HashMap::new();
-    let mut watch_roots: Vec<(&'static str, PathBuf, PathBuf)> = Vec::new();
+    let mut files: HashMap<LivePath, Cursor> = HashMap::new();
+    let mut watch_roots: Vec<WatchRoot> = Vec::new();
     for source in SOURCES {
         let home = home_for(source);
         let root = match source {
@@ -934,6 +973,8 @@ fn monitor(
     let (tx, rx) = std::sync::mpsc::sync_channel(2048);
     let overflow = Arc::new(AtomicBool::new(false));
     let reset = overflow.clone();
+    let roots = watch_roots.clone();
+    let watched_db = db.clone();
     let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
         if let Ok(event) = event {
             if event.need_rescan() {
@@ -943,10 +984,12 @@ fn monitor(
                 event.kind,
                 notify::EventKind::Create(_) | notify::EventKind::Modify(_)
             ) {
-                for path in event.paths.into_iter().filter_map(live_change_path) {
-                    if tx.try_send(path).is_err() {
-                        reset.store(true, Ordering::Relaxed);
-                    }
+                for path in event.paths {
+                    route_live_change(&roots, &watched_db, path, |change| {
+                        if tx.try_send(change).is_err() {
+                            reset.store(true, Ordering::Relaxed);
+                        }
+                    });
                 }
             }
         } else {
@@ -957,17 +1000,16 @@ fn monitor(
 
     let mut watched_dirs: HashSet<PathBuf> = HashSet::new();
     let mut last_pruned = Instant::now();
+    let mut last_poll = Instant::now();
     let mut scanned = None;
-    let mut db_stamp = (None, None);
-    let mut opencode_dirty = false;
-    let mut last_opencode_read: Option<Instant> = None;
-    let mut opencode_turns: Vec<Turn> = Vec::new();
+    let mut opencode = OpenCodeCursor::default();
     let mut shown: Option<LiveSpeedState> = None;
     let mut last_emit = Instant::now();
 
     while !stop.load(Ordering::SeqCst) {
         let overflowed = overflow.swap(false, Ordering::Relaxed);
-        if scanned.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(10)) || overflowed {
+        let rescan = scanned.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(10)) || overflowed;
+        if rescan {
             let recover = scanned.is_none() || overflowed;
             for (source, home, root) in &watch_roots {
                 if !root.is_dir() {
@@ -985,7 +1027,7 @@ fn monitor(
                     if *source == "antigravity" && root.file_name().is_some_and(|n| n == "conversations") {
                         for path in discover_antigravity_dbs(home) {
                             if recently_written_with_wal(&path) {
-                                files.entry(("antigravity", path)).or_default();
+                                files.entry(("antigravity", path)).or_default().dirty |= overflowed;
                             }
                         }
                     } else {
@@ -1009,58 +1051,51 @@ fn monitor(
         }
 
         // Process any queued FS notifications immediately.
-        for path in rx.try_iter().take(2048) {
-            if path == db {
-                opencode_dirty = true;
-            }
-            ingest_watch_path(&watch_roots, &mut files, path);
+        for change in rx.try_iter().take(2048) {
+            ingest_watch_path(&mut files, &mut opencode, change);
         }
 
-        if last_pruned.elapsed() >= Duration::from_secs(60) {
+        let prune = last_pruned.elapsed() >= Duration::from_secs(60);
+        if prune {
             files.retain(|(_, p), _| recently_written_with_wal(p));
             last_pruned = Instant::now();
         }
 
         let now = now_ms();
-        {
-            let stamp = |p: &Path| {
-                fs::metadata(p)
-                    .ok()
-                    .and_then(|m| Some((m.modified().ok()?, m.len())))
-            };
-            let current = (stamp(&db), stamp(&wal));
-            let oc_active = opencode_turns
-                .iter()
-                .any(|t| !matches!(t.phase, LivePhase::Idle) && now.saturating_sub(t.last_line_ms) <= PHASE_STALE_MS);
-            let oc_due = last_opencode_read.is_none_or(|t| t.elapsed() >= Duration::from_millis(300));
-            if (current != db_stamp || opencode_dirty || oc_active) && oc_due {
-                opencode_dirty = false;
-                last_opencode_read = Some(Instant::now());
-                opencode_turns = read_opencode_live_turns(&db, now);
-                db_stamp = current;
-            }
+        // Watch events drive immediate reads. The periodic sweep also covers missed
+        // events and open SQLite WALs whose visible mtime can lag behind writes.
+        let poll = rescan || last_poll.elapsed() >= FILE_POLL;
+        if poll {
+            last_poll = Instant::now();
+        }
+        opencode.dirty |= overflowed;
+        opencode.refresh(&db, &wal, now, poll);
+        let mut wait = FILE_POLL;
+        if opencode.dirty {
+            wait = pending_wait(opencode.last_read, OPENCODE_READ_INTERVAL);
         }
 
-        // Refresh all tracked files; avoid double-counting Antigravity transcript if its DB is already tracked.
-        let mut agy_db_ids: HashSet<String> = HashSet::new();
+        // Avoid double-counting an Antigravity transcript if its DB is already tracked.
+        let mut agy_db_ids = HashSet::new();
         for ((source, path), cursor) in &mut files {
-            if *source == "antigravity" && path.extension().is_some_and(|e| e == "db") {
-                cursor.refresh(source, path, now);
+            let initial = cursor.stamp.is_none();
+            let read = cursor.refresh(source, path, now, poll).is_some();
+            if prune || (initial && read) {
                 cursor.turn.prune(now);
-                if let Some(id) = &cursor.turn.id {
-                    agy_db_ids.insert(id.clone());
+            }
+            if cursor.dirty {
+                wait = wait.min(pending_wait(cursor.last_db_read, AGY_READ_INTERVAL));
+            }
+        }
+        for ((source, path), cursor) in &files {
+            if *source == "antigravity" && path.extension().is_some_and(|e| e == "db") {
+                if let Some(id) = cursor.turn.id.as_deref() {
+                    agy_db_ids.insert(id);
                 }
             }
         }
-        for ((source, path), cursor) in &mut files {
-            if *source == "antigravity" && path.extension().is_some_and(|e| e == "db") {
-                continue;
-            }
-            cursor.refresh(source, path, now);
-            cursor.turn.prune(now);
-        }
 
-        let mut active_agents: Vec<(&str, &Turn)> = Vec::new();
+        let mut active_agents = Vec::with_capacity(files.len() + opencode.turns.len());
         for ((source, path), cursor) in &files {
             if *source == "antigravity" && !path.extension().is_some_and(|e| e == "db") {
                 if cursor.turn.id.as_deref().is_some_and(|id| agy_db_ids.contains(id)) {
@@ -1069,7 +1104,7 @@ fn monitor(
             }
             active_agents.push((*source, &cursor.turn));
         }
-        for t in &opencode_turns {
+        for t in &opencode.turns {
             active_agents.push(("opencode", t));
         }
 
@@ -1102,20 +1137,16 @@ fn monitor(
             });
             last_emit = Instant::now();
             publish(next);
-            shown = newest.clone();
+            shown = newest;
         }
 
-        // Event-driven wait: wakes in <5ms on any file write; ticks every 200ms while active, 1000ms while idle.
-        let wait = if newest.is_some() {
-            Duration::from_millis(200)
-        } else {
-            Duration::from_millis(1000)
-        };
+        // Keep a trailing read scheduled even if the display is still idle.
+        if shown.is_some() {
+            wait = wait.min(ACTIVE_TICK);
+        }
+        wait = wait.min(FILE_POLL.saturating_sub(last_poll.elapsed()));
         if let Ok(first) = rx.recv_timeout(wait) {
-            if first == db {
-                opencode_dirty = true;
-            }
-            ingest_watch_path(&watch_roots, &mut files, first);
+            ingest_watch_path(&mut files, &mut opencode, first);
         }
     }
 }
@@ -1130,16 +1161,72 @@ fn live_change_path(path: PathBuf) -> Option<PathBuf> {
     }
 }
 
-fn ingest_watch_path(
-    watch_roots: &[(&'static str, PathBuf, PathBuf)],
-    files: &mut HashMap<(&'static str, PathBuf), Cursor>,
+type LivePath = (&'static str, PathBuf);
+type WatchRoot = (&'static str, PathBuf, PathBuf);
+type DbStamp = (Option<(SystemTime, u64)>, Option<(SystemTime, u64)>);
+
+fn route_live_change(
+    watch_roots: &[WatchRoot],
+    db: &Path,
     path: PathBuf,
+    mut send: impl FnMut(LivePath),
 ) {
+    let Some(path) = live_change_path(path) else { return };
+    if path == db {
+        send(("opencode", path));
+        return;
+    }
     for (source, _, root) in watch_roots {
         if path.starts_with(root) && accepts_path(source, &path) {
-            let cursor = files.entry((*source, path.clone())).or_default();
-            cursor.dirty = true;
+            send((*source, path.clone()));
         }
+    }
+}
+
+fn ingest_watch_path(
+    files: &mut HashMap<LivePath, Cursor>,
+    opencode: &mut OpenCodeCursor,
+    change: LivePath,
+) {
+    if change.0 == "opencode" {
+        opencode.dirty = true;
+    } else {
+        files.entry(change).or_default().dirty = true;
+    }
+}
+
+fn pending_wait(last: Option<Instant>, interval: Duration) -> Duration {
+    last.map_or(Duration::ZERO, |at| interval.saturating_sub(at.elapsed()))
+}
+
+#[derive(Default)]
+struct OpenCodeCursor {
+    stamp: DbStamp,
+    dirty: bool,
+    last_read: Option<Instant>,
+    turns: Vec<Turn>,
+}
+
+impl OpenCodeCursor {
+    fn refresh(&mut self, db: &Path, wal: &Path, now: i64, poll: bool) {
+        if (!poll && !self.dirty)
+            || self.last_read.is_some_and(|t| t.elapsed() < OPENCODE_READ_INTERVAL)
+        {
+            return;
+        }
+        let stamp = |p: &Path| {
+            fs::metadata(p)
+                .ok()
+                .and_then(|m| Some((m.modified().ok()?, m.len())))
+        };
+        let current = (stamp(db), stamp(wal));
+        if !self.dirty && self.stamp == current && !self.turns.iter().any(|t| t.active_phase(now)) {
+            return;
+        }
+        self.dirty = false;
+        self.last_read = Some(Instant::now());
+        self.turns = read_opencode_live_turns(db, now);
+        self.stamp = current;
     }
 }
 
@@ -1288,6 +1375,77 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    fn watcher_filters_unrelated_activity_before_waking_the_monitor() {
+        let roots: Vec<WatchRoot> = vec![
+            ("gemini-cli", "g".into(), "g".into()),
+            ("antigravity", "g/ag".into(), "g/ag/conversations".into()),
+            ("codex", "c".into(), "c/sessions".into()),
+            ("dsh", "d".into(), "d/sessions".into()),
+            ("claude-code", "a".into(), "a/projects".into()),
+        ];
+        let db = Path::new("o/opencode.db");
+        let mut changes = vec![];
+        for raw in [
+            "g/settings.json",
+            "g/ag/brain/project/task.md",
+            "g/ag/conversations/00000000-0000-0000-0000-000000000001.db-shm",
+            "o/opencode.db-shm",
+            "o/another.db-wal",
+            "c/archive/not-watched.jsonl",
+            "g/tmp/project/chats/session.json",
+            "g/ag/conversations/00000000-0000-0000-0000-000000000001.db-wal",
+            "o/opencode.db-wal",
+            "c/sessions/rollout.jsonl.zst",
+            "d/sessions/session.v4.jsonl.zstd",
+            "a/projects/agent.jsonl",
+        ] {
+            route_live_change(&roots, db, raw.into(), |change| changes.push(change));
+        }
+        let sources: Vec<_> = changes.iter().map(|(source, _)| *source).collect();
+        assert_eq!(sources, ["gemini-cli", "antigravity", "opencode", "codex", "dsh", "claude-code"]);
+        assert_eq!(changes[1].1.extension().unwrap(), "db");
+        assert_eq!(changes[2].1, db);
+    }
+
+    #[test]
+    fn database_read_throttle_preserves_trailing_events() {
+        let mut oc = OpenCodeCursor {
+            dirty: true,
+            last_read: Some(Instant::now()),
+            ..Default::default()
+        };
+        let mut ag = Cursor {
+            dirty: true,
+            last_db_read: Some(Instant::now()),
+            ..Default::default()
+        };
+        let db = Path::new("watch-test.db");
+        let wal = db.with_extension("db-wal");
+        oc.refresh(db, &wal, 12_000, false);
+        assert!(oc.dirty);
+        assert!(ag.refresh("antigravity", db, 12_000, false).is_none());
+        assert!(ag.dirty);
+        assert!(pending_wait(oc.last_read, OPENCODE_READ_INTERVAL) < FILE_POLL);
+        assert!(pending_wait(ag.last_db_read, AGY_READ_INTERVAL) < FILE_POLL);
+    }
+
+    #[test]
+    fn claude_dedup_expires_and_speed_samples_preserve_tie_order() {
+        let mut t = Turn::default();
+        for (idx, at) in [500, 2_000, 3_000, 2_000, 1_000, 4_000].into_iter().enumerate() {
+            t.record("claude-code", &json!({"type":"user", "time":at-500}));
+            t.record("claude-code", &json!({"type":"assistant","time":at,
+                "message":{"id":idx.to_string(),"stop_reason":"end_turn","usage":{"output_tokens":idx + 1}}}));
+        }
+        // Keep the first 2_000ms sample when only one of the tied rows fits.
+        assert_eq!(avg_speed_from(t.responses.iter(), 3), Some(11.0 / 1.5));
+        t.prune(RETENTION_MS + 3_000);
+        assert_eq!(t.claude_seen.len(), 2);
+        assert_eq!(t.response_pos.len(), 2);
+        assert_eq!(t.responses.len(), 2);
+    }
+
+    #[test]
     fn sqlite_live_notifications_skip_reader_activity_but_keep_wal_commits() {
         for db in [
             PathBuf::from("opencode/opencode.db"),
@@ -1393,6 +1551,20 @@ mod tests {
     }
 
     #[test]
+    fn claude_subagent_live_keys_match_the_catalog_after_appends() {
+        let path = std::env::temp_dir().join(format!("prism-live-agent-{}.jsonl", std::process::id()));
+        fs::write(&path, b"{\"sessionId\":\"main\",\"isSidechain\":true}\n").unwrap();
+        let mut cursor = Cursor::default();
+        cursor.refresh("claude-code", &path, 10_000, true).unwrap();
+        let expected = format!("main::subagent::{}", path.file_stem().unwrap().to_string_lossy());
+        assert_eq!(cursor.turn.id.as_deref(), Some(expected.as_str()));
+        File::options().append(true).open(&path).unwrap().write_all(b"{\"type\":\"summary\"}\n").unwrap();
+        cursor.refresh("claude-code", &path, 11_000, true).unwrap();
+        assert_eq!(cursor.turn.id.as_deref(), Some(expected.as_str()));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn jsonl_cursor_retries_partial_record_on_append() {
         let path =
             std::env::temp_dir().join(format!("prism-live-partial-{}.jsonl", std::process::id()));
@@ -1402,7 +1574,7 @@ mod tests {
         )
         .unwrap();
         let mut cursor = Cursor::default();
-        cursor.refresh("dsh", &path, 10_500).unwrap();
+        cursor.refresh("dsh", &path, 10_500, true).unwrap();
         assert_eq!(cursor.turn.start, Some(10_000));
         File::options()
             .append(true)
@@ -1410,7 +1582,12 @@ mod tests {
             .unwrap()
             .write_all(b"{\"type\":\"assistant/message\",\"time\":13000,\"data\":{\"usage\":{\"outputTokens\":90}}}}\n")
             .unwrap();
-        cursor.refresh("dsh", &path, 13_000).unwrap();
+        // An unrelated write must not read this file. A matching notification
+        // should observe the append immediately, before the fallback sweep.
+        assert!(cursor.refresh("dsh", &path, 13_000, false).is_none());
+        assert!(cursor.turn.responses.is_empty());
+        cursor.dirty = true;
+        cursor.refresh("dsh", &path, 13_000, false).unwrap();
         assert_eq!(
             evaluate_live_snapshot(&[("dsh", &cursor.turn)], 13_000)
                 .unwrap()
@@ -1432,13 +1609,24 @@ mod tests {
              INSERT INTO message VALUES ('s',10000,'{\"role\":\"assistant\",\"time\":{\"created\":10000,\"completed\":13000},\"tokens\":{\"output\":90}}','m');",
         )
         .unwrap();
-        let turns = read_opencode_live_turns(&path, 13_000);
-        let refs: Vec<(&str, &Turn)> = turns.iter().map(|t| ("opencode", t)).collect();
+        let mut cursor = OpenCodeCursor::default();
+        let wal = path.with_extension("sqlite-wal");
+        cursor.refresh(&path, &wal, 13_000, false);
+        assert!(cursor.last_read.is_none());
+        cursor.refresh(&path, &wal, 13_000, true);
+        let refs: Vec<(&str, &Turn)> = cursor.turns.iter().map(|t| ("opencode", t)).collect();
         assert_eq!(
             evaluate_live_snapshot(&refs, 13_000).unwrap().output_tok_per_sec,
             Some(30.0)
         );
         assert!(evaluate_live_snapshot(&refs, 17_000).is_none());
+        cursor.last_read = None;
+        cursor.refresh(&path, &wal, 17_000, true);
+        assert!(cursor.last_read.is_none(), "idle sweep must not reopen an unchanged DB");
+        cursor.dirty = true;
+        cursor.refresh(&path, &wal, 17_000, false);
+        assert!(cursor.last_read.is_some(), "same-stamp writes must still be read");
+        assert!(!cursor.dirty);
         drop(conn);
         fs::remove_file(path).unwrap();
     }

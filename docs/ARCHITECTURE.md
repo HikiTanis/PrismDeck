@@ -66,6 +66,12 @@ While the Unified Vault aggregates all 6 harnesses by workspace path or timeline
 - Multi-source selections execute grouped per provider: backups generate one package per provider (exporting selected IDs only unless `Back up entire project & files…` is invoked); multi-source deletes run per-provider previews, default `projectMode: "none"` to preserve shared directories, and allow retrying only failed groups.
 - **Cross-provider project-folder guard (`main.rs` + `project_paths.rs`)**: Whenever a user requests deleting a project directory in Codex, Antigravity, or DSH, the Rust host scans all other 5 configured harnesses — including every root in Antigravity multi-root workspaces (`workspace_uris`) — using OS directory identity and Windows Unicode case-folding (`CompareStringOrdinal`) while respecting per-directory NTFS case-sensitivity flags (`FileCaseSensitiveInfo`). Any external reference or unreadable/incomplete external index blocks directory deletion.
 
+## Codex catalog and deletion
+
+Lists and scope previews share a local SQLite cache of protected header metadata. A hit requires a matching hash of the bytes consumed by the decoder. A deletion command builds its own scope from the original files. Before each request it checks the live SQLite relationships, history dependencies and target hashes again. One app server handles a single batch in one data folder. A missing or mismatched acknowledgment stops subsequent requests.
+
+The UI applies unique confirmed IDs to the affected projects, then refreshes the source in the background. If the refresh fails, the affected source stays read-only until verification succeeds.
+
 ## Telemetry Provenance, Pricing & Caching
 
 - **Explicit provenance**: Every metric carries `measured`, `estimated` (`≈`), or `unavailable` (`—`). API-equivalent cost estimates are strictly separated from subscription windows (Codex local rollout `5h / 7d` rate limits and optional user-configured Claude Code statusline JSON).

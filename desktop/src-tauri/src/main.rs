@@ -35,11 +35,31 @@ mod telemetry;
 mod updater;
 mod window_shell;
 
-static OPERATING: AtomicBool = AtomicBool::new(false);
-struct OperationGuard;
+// A named lease is a read-only delete plan. Every other operation takes
+// the exclusive lease, including deletion with a previously issued token.
+static OPERATING: Mutex<Vec<Option<&'static str>>> = Mutex::new(Vec::new());
+struct OperationGuard(Option<&'static str>);
+impl OperationGuard {
+    fn acquire(action: &Operation, provider: &Provider) -> Result<Self, String> {
+        let lease = matches!(action, Operation::PlanDelete).then(|| provider.as_str());
+        Self::reserve(lease)
+    }
+
+    fn reserve(lease: Option<&'static str>) -> Result<Self, String> {
+        let mut active = OPERATING.lock().map_err(|_| "Operation lock poisoned")?;
+        if !active.is_empty() && (lease.is_none() || active.len() >= 2 ||
+            active.contains(&None) || active.contains(&lease)) {
+            return Err("Another operation is running".into());
+        }
+        active.push(lease);
+        Ok(Self(lease))
+    }
+}
 impl Drop for OperationGuard {
     fn drop(&mut self) {
-        OPERATING.store(false, Ordering::SeqCst);
+        if let Ok(mut active) = OPERATING.lock() {
+            active.retain(|lease| *lease != self.0);
+        }
     }
 }
 
@@ -76,6 +96,23 @@ impl Default for Reports {
             snapshot: report_cache::ReportCache::new(1, Duration::from_secs(30)),
             history: report_cache::ReportCache::new(6, Duration::from_secs(12)),
         }
+    }
+}
+
+impl RuntimeSettings {
+    fn sessions_changed(&mut self, provider: &str) {
+        // Invalidate completed reports and reject replies from the old generation.
+        // Don't make an operation wait for an in-flight scan. Unrelated providers
+        // can keep their summaries, subject to the usual file-stamp checks.
+        let mut files = self.reports.files.try_lock()
+            .map(|mut files| std::mem::take(&mut *files))
+            .unwrap_or_default();
+        files.invalidate_provider(provider);
+        self.reports = Arc::new(Reports {
+            files: Mutex::new(files),
+            history_files: self.reports.history_files.clone(),
+            ..Reports::default()
+        });
     }
 }
 
@@ -202,6 +239,8 @@ struct ReadRequest {
     project_id: Option<String>,
     id: Option<String>,
     offset: Option<u32>,
+    #[serde(default)]
+    omit_navigation: bool,
     session_path: Option<String>,
 }
 
@@ -294,19 +333,31 @@ fn execute_payload(
     }
     drop(stdin);
     let stdout = child.stdout.take().ok_or("Missing engine output")?;
+    let (notify, done) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        stdout
+        let result = stdout
             .take(32 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes)
-            .map(|_| bytes)
+            .map(|_| bytes);
+        let _ = notify.send(());
+        result
     });
     let start = Instant::now();
+    // The pipe reader wakes us on EOF. Writes have no cancellation timeout:
+    // the engine may be committing an operation or preserving recovery copies.
+    let mut eof = false;
     loop {
-        match child.try_wait() {
+        let status = if operation { child.wait().map(Some) } else { child.try_wait() };
+        match status {
             Ok(Some(_)) => break,
-            Ok(None) if operation || start.elapsed() < Duration::from_secs(90) => {
-                std::thread::sleep(Duration::from_millis(30))
+            Ok(None) if start.elapsed() < Duration::from_secs(90) => {
+                if eof {
+                    std::thread::sleep(Duration::from_millis(2));
+                } else {
+                    eof = !matches!(done.recv_timeout(Duration::from_millis(100)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+                }
             }
             status => {
                 let _ = child.kill();
@@ -326,7 +377,7 @@ fn execute_payload(
     if bytes.len() > 32 * 1024 * 1024 {
         return Err("Catalog is too large for this preview".into());
     }
-    let response: serde_json::Value =
+    let mut response: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|e| format!("Invalid engine response: {e}"))?;
     if response["ok"] != true {
         return Err(response["error"]
@@ -334,7 +385,7 @@ fn execute_payload(
             .unwrap_or("Engine read failed")
             .to_owned());
     }
-    Ok(response["result"].clone())
+    Ok(response["result"].take())
 }
 
 const ALL_PROVIDER_IDS: &[&str] = &[
@@ -432,6 +483,7 @@ fn check_cross_provider_project_references(
             targets.iter().any(|target| target.overlaps(&dir))
         })
     };
+    let mut inputs = Vec::new();
     for &prov in ALL_PROVIDER_IDS {
         if prov == target_provider {
             continue;
@@ -446,8 +498,10 @@ fn check_cross_provider_project_references(
             }
             continue;
         }
-        let home_str = home.to_string_lossy().into_owned();
-        match harnesses::read_native_catalog(prov, Some(&home_str), "zh") {
+        inputs.push((prov, home.to_string_lossy().into_owned()));
+    }
+    let mut inspect = |prov: &str, catalog: Result<harnesses::NativeCatalog, String>| {
+        match catalog {
             Ok(cat) => {
                 if cat.warnings.iter().any(|w| !is_benign_absent_warning(w)) {
                     report.unknown_providers.push(prov.to_string());
@@ -477,6 +531,21 @@ fn check_cross_provider_project_references(
                 report.unknown_providers.push(prov.to_string());
             }
         }
+    };
+    // Folder removal still needs every other source. Overlap at most two
+    // reads and consume in source order so a large catalog is released early.
+    let read = |(provider, home): &(&str, String)| {
+        harnesses::read_native_catalog(provider, Some(home), "zh")
+    };
+    for pair in inputs.chunks(2) {
+        std::thread::scope(|scope| {
+            let second = pair.get(1).map(|input| scope.spawn(|| read(input)));
+            inspect(pair[0].0, read(&pair[0]));
+            if let Some(task) = second {
+                let catalog = task.join().unwrap_or_else(|_| Err("Scope check failed".into()));
+                inspect(pair[1].0, catalog);
+            }
+        });
     }
     report
 }
@@ -585,8 +654,10 @@ async fn run_operation(
         id: None,
         session_path: None,
         offset: None,
+        omit_navigation: false,
     }
     .validate()?;
+    let source = request.provider.as_str();
     let native_files = matches!(request.provider, Provider::ClaudeCode | Provider::GeminiCli | Provider::Opencode);
     let export = (native_files || request.provider == Provider::Opencode)
         && matches!(request.action, Operation::Backup);
@@ -613,10 +684,7 @@ async fn run_operation(
             .app_data_dir()
             .map_err(|e| e.to_string())?
             .join("vault.sqlite");
-        if OPERATING.swap(true, Ordering::SeqCst) {
-            return Err("Another operation is running".into());
-        }
-        let guard = OperationGuard;
+        let guard = OperationGuard::acquire(&request.action, &request.provider)?;
         let changed = matches!(
             request.action,
             Operation::Import | Operation::Delete | Operation::Restore | Operation::Purge
@@ -667,7 +735,7 @@ async fn run_operation(
         .map_err(|e| e.to_string())??;
         if changed {
             if let Ok(mut config) = app.state::<AppRuntimeState>().settings.lock() {
-                config.reports = Arc::default();
+                config.sessions_changed(source);
             }
         }
         return Ok(result);
@@ -688,7 +756,6 @@ async fn run_operation(
     let changes_sessions = matches!(
         request.action,
         Operation::Import
-            | Operation::Trash
             | Operation::Restore
             | Operation::Purge
             | Operation::TrashProject
@@ -703,10 +770,7 @@ async fn run_operation(
         return Err("Request too large".into());
     }
     let engine = engine_path(&app)?;
-    if OPERATING.swap(true, Ordering::SeqCst) {
-        return Err("Another operation is running".into());
-    }
-    let guard = OperationGuard;
+    let guard = OperationGuard::acquire(&request.action, &request.provider)?;
     let res = tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
         let provider = request.provider.as_str();
@@ -812,7 +876,7 @@ async fn run_operation(
 
     if changes_sessions {
         if let Ok(mut config) = app.state::<AppRuntimeState>().settings.lock() {
-            config.reports = Arc::default();
+            config.sessions_changed(source);
         }
     }
     Ok(res)
@@ -875,12 +939,13 @@ async fn read_catalog(
                 }
                 Action::Preview => {
                     let sid = request.id.as_deref().unwrap_or("");
-                    let prev = harnesses::read_native_preview(
+                    let prev = harnesses::read_native_preview_page(
                         p,
                         home,
                         sid,
                         request.session_path.as_deref(),
                         request.offset.unwrap_or(0) as usize,
+                        request.omit_navigation,
                     )?;
                     serde_json::to_value(prev).map_err(|e| e.to_string())
                 }
@@ -1644,7 +1709,7 @@ fn main() {
         })
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::CloseRequested { api, .. } => {
-                if OPERATING.load(Ordering::SeqCst) {
+                if OPERATING.lock().map(|active| !active.is_empty()).unwrap_or(true) {
                     api.prevent_close();
                 } else if window.label() == "main"
                     && window.app_handle().tray_by_id("prism-tray").is_some()
@@ -1754,6 +1819,19 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<ReadRequest>(payload).is_err());
         }
+    }
+    #[test]
+    fn read_only_delete_plans_can_overlap_but_writes_stay_exclusive() {
+        let plan = OperationGuard::acquire(&Operation::PlanDelete, &Provider::Codex).unwrap();
+        assert!(OperationGuard::acquire(&Operation::PlanDelete, &Provider::Codex).is_err());
+        let other = OperationGuard::acquire(&Operation::PlanDelete, &Provider::Dsh).unwrap();
+        assert!(OperationGuard::acquire(&Operation::PlanDelete, &Provider::Opencode).is_err());
+        drop(plan);
+        assert!(OperationGuard::acquire(&Operation::Delete, &Provider::Codex).is_err());
+        drop(other);
+        let _writer = OperationGuard::acquire(&Operation::Delete, &Provider::Codex).unwrap();
+        assert!(OperationGuard::acquire(&Operation::Restore, &Provider::Dsh).is_err());
+        assert!(OperationGuard::acquire(&Operation::PlanDelete, &Provider::Dsh).is_err());
     }
     #[test]
     fn preview_requires_identity_and_absolute_home() {

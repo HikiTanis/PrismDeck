@@ -275,7 +275,7 @@ export function SearchView({
           <div className="telemetry-session-list">
             {hits.map((h) => (
               <button
-                key={`${h.provider}:${h.sessionId}`}
+                key={`${h.provider}:${h.sessionId}:${h.sessionPath}`}
                 type="button"
                 className="telemetry-session-row"
                 onClick={() => onOpenHit(h)}

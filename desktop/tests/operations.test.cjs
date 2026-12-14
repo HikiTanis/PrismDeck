@@ -223,6 +223,48 @@ test('Codex diagnostics preserve compressed rollouts with plain index paths', ()
 });
 
 
+test('Codex delete scope respects conflicting parents, additional edges and missing indexed children', () => {
+  const home = path.join(work, 'delete-edges');
+  fs.cpSync(source.codex, home, { recursive: true });
+  const args = { provider: 'codex', home, projectMode: 'none' };
+  const project = success({ ...args, action: 'list' }, true).projects[0];
+  const child = project.sessions.find(s => s.subagent);
+  const primary = project.sessions.find(s => s.id === child.parentId);
+  const other = project.sessions.find(s => !s.subagent && s.id !== primary.id);
+  const scope = { ...args, action: 'planDelete', ids: [other.id] };
+  const { DatabaseSync } = require('node:sqlite');
+  function edit(fn) {
+    const db = new DatabaseSync(path.join(home, 'state_5.sqlite'));
+    try { fn(db); } finally { db.close(); }
+  }
+  function assertBlocked(reason) {
+    const before = snapshot(home);
+    const response = request(scope);
+    assert.equal(response.ok, false, reason);
+    assert.match(response.error, /关联范围|scope|relationship/i);
+    assert.deepEqual(snapshot(home), before, 'planning must not alter the index or session files');
+  }
+  edit(db => {
+    db.exec('CREATE TABLE threads(id TEXT PRIMARY KEY, rollout_path TEXT, parent_thread_id TEXT);' +
+      'CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT)');
+    for (const s of project.sessions) db.prepare('INSERT INTO threads VALUES(?,?,?)').run(s.id,s.path,s.parentId || '');
+    db.prepare('INSERT INTO thread_spawn_edges VALUES(?,?)').run(other.id,child.id);
+  });
+  assertBlocked('a conflicting threads.parent_thread_id must not hide a spawn edge');
+  edit(db => {
+    db.exec("UPDATE threads SET parent_thread_id=''; DELETE FROM thread_spawn_edges");
+    db.prepare('INSERT INTO thread_spawn_edges VALUES(?,?),(?,?)').run(primary.id,child.id,other.id,child.id);
+  });
+  assertBlocked('the display parent must not hide a second spawn edge');
+  edit(db => {
+    db.exec('DELETE FROM thread_spawn_edges');
+    db.prepare('INSERT INTO thread_spawn_edges VALUES(?,?)').run(other.id,crypto.randomUUID());
+  });
+  assertBlocked('a missing threads row must not hide an indexed descendant');
+  edit(db => db.exec('DELETE FROM thread_spawn_edges'));
+  assert.deepEqual(success(scope).sessions.map(s => s.id), [other.id]);
+});
+
 test('Codex paginated groups use indexed entry and fingerprint every fragment', () => {
   const home = path.join(work, 'paged-scope'); fs.cpSync(source.codex, home, { recursive: true });
   const args = {provider: 'codex', home};

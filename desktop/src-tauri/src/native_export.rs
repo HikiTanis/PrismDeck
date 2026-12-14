@@ -109,7 +109,7 @@ pub(crate) fn claude_raw_session_id(canonical_id: &str) -> &str {
 }
 
 fn rows(conn: &Connection, sql: &str, key: &str) -> Result<Vec<Value>> {
-    let mut stmt = conn.prepare(sql)?;
+    let mut stmt = conn.prepare_cached(sql)?;
     let names: Vec<_> = stmt.column_names().into_iter().map(str::to_owned).collect();
     let mut rows = stmt.query([key])?;
     let mut values = Vec::new();
@@ -141,15 +141,17 @@ pub(crate) fn opencode_dump(conn: &Connection, id: &str) -> Result<Value> {
         "SELECT * FROM project WHERE id=?1",
         session["project_id"].as_str().unwrap_or(""),
     )?;
-    let mut dump = json!({"session":session,"project":project,
-        "messages":rows(conn,"SELECT * FROM message WHERE session_id=?1 ORDER BY time_created,id",id)?,
-        "parts":rows(conn,"SELECT * FROM part WHERE session_id=?1 ORDER BY time_created,id",id)?});
+    // Move the rows directly into the dump. Serializing through json! would
+    // clone the complete message and part arrays, including long transcripts.
+    let mut dump = Value::Object(Map::new());
+    dump["session"] = session;
+    dump["project"] = project.into();
+    dump["messages"] = rows(conn, "SELECT * FROM message WHERE session_id=?1 ORDER BY time_created,id", id)?.into();
+    dump["parts"] = rows(conn, "SELECT * FROM part WHERE session_id=?1 ORDER BY time_created,id", id)?.into();
     for table in ["session_message", "todo"] {
-        let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-            [table],
-            |r| r.get(0),
-        )?;
+        let exists: bool = conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)"
+        )?.query_row([table], |r| r.get(0))?;
         if exists {
             dump[table] = rows(
                 conn,
@@ -273,7 +275,7 @@ fn package(req: &OperationRequest, file: &mut File) -> Result<(usize, usize)> {
         }
     } else {
         // Claude Code & Gemini CLI: match native_trash.rs parent->subagents expansion when include_descendants is true!
-        let parent_subagent_dirs: Vec<PathBuf> = if provider == "claude-code" && include_descendants {
+        let parent_subagent_dirs: HashSet<PathBuf> = if provider == "claude-code" && include_descendants {
             flat.iter()
                 .filter(|(s, proj_id, _, _)| {
                     !s.subagent && (requested_ids.contains(&s.id) || projects.contains(proj_id))
@@ -284,13 +286,14 @@ fn package(req: &OperationRequest, file: &mut File) -> Result<(usize, usize)> {
                 })
                 .collect()
         } else {
-            Vec::new()
+            HashSet::new()
         };
         for (i, (session, proj_id, _, _)) in flat.iter().enumerate() {
             let p = Path::new(&session.path);
             if requested_ids.contains(&session.id)
                 || (projects.contains(proj_id) && !session.subagent)
-                || parent_subagent_dirs.iter().any(|dir| p.starts_with(dir))
+                || (!parent_subagent_dirs.is_empty()
+                    && p.ancestors().any(|dir| parent_subagent_dirs.contains(dir)))
             {
                 selected_indices.push(i);
             }
@@ -325,7 +328,9 @@ fn package(req: &OperationRequest, file: &mut File) -> Result<(usize, usize)> {
                 written: 0,
                 limit: entry_limit,
             };
-            serde_json::to_writer(&mut bounded, &dump)?;
+            let mut writer = io::BufWriter::new(&mut bounded);
+            serde_json::to_writer(&mut writer, &dump)?;
+            writer.into_inner().map_err(|e| e.into_error())?;
             total_exported_bytes = total_exported_bytes.saturating_add(bounded.written);
             (None, name)
         } else {
@@ -635,12 +640,12 @@ pub(crate) fn import(req: &OperationRequest) -> Result<Value> {
         .as_array()
         .filter(|v| !v.is_empty() && v.len() <= MAX_PACKAGE_SESSIONS)
         .ok_or("Invalid package sessions")?;
-    let mut projects = std::collections::BTreeMap::new();
-    for rec in records {
-        let p = rec["project"].as_str().unwrap_or("");
-        projects.insert(p, json!({"path":p,"title":rec["projectTitle"]}));
-    }
     if matches!(req.action, Operation::PackageInfo) {
+        let mut projects = std::collections::BTreeMap::new();
+        for rec in records {
+            let p = rec["project"].as_str().unwrap_or("");
+            projects.insert(p, json!({"path":p,"title":rec["projectTitle"]}));
+        }
         let sub = records.iter().filter(|rec| rec["subagent"] == true).count();
         return Ok(
             json!({"projects":projects.into_values().collect::<Vec<_>>(),"bytes":bytes,"created":"","mainCount":records.len()-sub,

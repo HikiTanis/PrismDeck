@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { Button, Card, Dialog, Input, Select } from "./components/ui";
 import { formatBytes, providerColors, providerNames } from "./types";
-import { writableProviders, type OperationGroup } from "./unifiedVault";
+import { normalizeWorkspacePath, summarizeBackup, writableProviders, type OperationGroup } from "./unifiedVault";
 import type {
   Catalog,
   Gateway,
@@ -45,6 +45,17 @@ type MultiDeleteRow = {
   message: string;
 };
 
+// Match the storage directory, not the shared project folder. Unresolved
+// paths get exclusive review so aliases cannot race a provider's home lock.
+function reviewHomeKey(home: string): string {
+  const path = normalizeWorkspacePath(home)
+    .toLowerCase()
+    .replace(/^\/\/\?\/unc\//, "//")
+    .replace(/^\/\/\?\//, "")
+    .replace(/\/{2,}/g, "/");
+  return /^(?:[a-z]:)?\//.test(path) && !/(^|\/)\.{1,2}(\/|$)/.test(path) ? path : "";
+}
+
 function detectProviderFromPackagePath(path: string): Provider | null {
   const low = path.trim().toLocaleLowerCase();
   if (low.endsWith(".claude-codechat")) return "claude-code";
@@ -83,6 +94,7 @@ type DeletePlan = {
   projectBlocked?: boolean;
   projectBlockReason?: string;
 };
+type DeleteResult = { message?: string; affectedIds?: unknown };
 type RepairPlan = {
   diagnostic?: string;
   token: string;
@@ -100,10 +112,13 @@ type Props = {
   page: string;
   catalog: Catalog | null;
   catalogs?: Partial<Record<Provider, Catalog>>;
+  customHomes?: Partial<Record<Provider, string>>;
   onProviderChange?: (provider: Provider) => void;
   command: Command | null;
   clearCommand: () => void;
-  onRefresh: () => void;
+  onRefresh: (changed: Provider[]) => void;
+  onDeleteSettled?: (provider: Provider, home: string, affectedIds?: unknown) => void;
+  unverified?: (provider: Provider) => boolean;
   onBusy: (value: boolean) => void;
   onFocusSession: (id: string, provider?: Provider) => void;
 };
@@ -117,10 +132,13 @@ export function Operations({
   page,
   catalog,
   catalogs,
+  customHomes,
   onProviderChange,
   command,
   clearCommand,
   onRefresh,
+  onDeleteSettled,
+  unverified,
   onBusy,
   onFocusSession,
 }: Props) {
@@ -128,9 +146,11 @@ export function Operations({
   const [active, setActive] = useState<Command | null>(null);
   const effectiveProvider: Provider = active?.provider ?? provider;
   const effectiveCatalog: Catalog | null =
-    catalogs?.[effectiveProvider] ?? catalog;
+    catalogs?.[effectiveProvider] ?? (catalog?.provider === effectiveProvider ? catalog : null);
+  const sourceHome = (source: Provider) =>
+    catalogs?.[source]?.home || customHomes?.[source] || (source === provider ? home : "");
   const effectiveHome: string =
-    active?.home ?? effectiveCatalog?.home ?? home;
+    active?.home ?? sourceHome(effectiveProvider);
   const antigravity = effectiveProvider === "antigravity";
   const nativeTranscript = effectiveProvider === "claude-code" || effectiveProvider === "gemini-cli" || effectiveProvider === "opencode";
   const originalIdentity = antigravity || nativeTranscript;
@@ -175,50 +195,19 @@ export function Operations({
     active?.action === "backup" && multiBackupRows.length > 1;
   const isMultiDelete =
     active?.action === "delete" && multiDeleteRows.length > 1;
-  const allowedProjects =
-    effectiveCatalog?.projects.filter((p) =>
-      files
-        ? p.canBackupFiles !== false && p.sessions.some((s) => !s.subagent)
-        : p.sessions.some((s) => !s.subagent),
-    ) || [];
-  const selectedProjects = projects.filter((id) =>
-    allowedProjects.some((p) => p.id === id),
+  const deleteBlocked = active?.action === "delete" && (isMultiDelete
+    ? multiDeleteRows.some((row) => row.status !== "done" && unverified?.(row.group.provider))
+    : unverified?.(effectiveProvider));
+  const activeIds = useMemo(() => new Set(active?.ids), [active?.ids]);
+  const backupCatalog =
+    active?.action === "backup" && !isMultiBackup ? effectiveCatalog : null;
+  const {
+    allowedProjects, selectedProjects, selectedProjectSet,
+    main: backupMainCount, sub: backupSubagentCount, bytes: backupBytes,
+  } = useMemo(
+    () => summarizeBackup(backupCatalog, activeIds, projects, files, includeDescendants),
+    [backupCatalog, activeIds, projects, files, includeDescendants],
   );
-  const allCatalogSessions =
-    effectiveCatalog?.projects.flatMap((p) =>
-      p.sessions.map((s) => ({ projectId: p.id, session: s })),
-    ) || [];
-  const backupScope = (() => {
-    if (!effectiveCatalog) return [];
-    if (files) {
-      return allCatalogSessions
-        .filter((item) => selectedProjects.includes(item.projectId))
-        .map((item) => item.session);
-    }
-    const picked = new Set<string>(active?.ids || []);
-    for (const item of allCatalogSessions) {
-      if (selectedProjects.includes(item.projectId) && !item.session.subagent) {
-        picked.add(item.session.id);
-      }
-    }
-    if (includeDescendants && picked.size > 0) {
-      let prevSize = 0;
-      while (picked.size !== prevSize) {
-        prevSize = picked.size;
-        for (const item of allCatalogSessions) {
-          if (item.session.parentId && picked.has(item.session.parentId)) {
-            picked.add(item.session.id);
-          }
-        }
-      }
-    }
-    return allCatalogSessions
-      .filter((item) => picked.has(item.session.id))
-      .map((item) => item.session);
-  })();
-  const backupMainCount = backupScope.filter((s) => !s.subagent).length;
-  const backupSubagentCount = backupScope.length - backupMainCount;
-  const backupBytes = backupScope.reduce((sum, s) => sum + s.bytes, 0);
   function expectedNames(paths: string[]) {
     return paths
       .map(
@@ -231,24 +220,27 @@ export function Operations({
       .join("\n");
   }
   const deleteNames = expectedNames(plan?.paths || []);
-  const deletingSessions =
-    effectiveCatalog?.projects
-      .flatMap((p) => p.sessions)
-      .filter((s) => active?.ids.includes(s.id)) || [];
-  const canProcessProject = !nativeTranscript &&
-    deletingSessions.length > 0 &&
-    deletingSessions.every((s) => !s.subagent) &&
-    ((!active?.batch && !antigravity) ||
-      (effectiveCatalog?.projects
-        .filter((p) => p.sessions.some((s) => active?.ids.includes(s.id)))
-        .every(
-          (p) =>
-            (!antigravity || p.canBackupFiles === true) &&
-            p.sessions
-              .filter((s) => !s.subagent)
-              .every((s) => active?.ids.includes(s.id)),
-        ) ??
-        false));
+  const canProcessProject = useMemo(() => {
+    if (active?.action !== "delete" || isMultiDelete || nativeTranscript || !effectiveCatalog)
+      return false;
+    let matched = false;
+    for (const project of effectiveCatalog.projects) {
+      let selected = false;
+      let unselectedMain = false;
+      for (const session of project.sessions) {
+        if (activeIds.has(session.id)) {
+          if (session.subagent) return false;
+          selected = matched = true;
+        } else if (!session.subagent) {
+          unselectedMain = true;
+        }
+      }
+      if (selected && (active.batch || antigravity) &&
+          (unselectedMain || (antigravity && project.canBackupFiles !== true)))
+        return false;
+    }
+    return matched;
+  }, [active, activeIds, antigravity, effectiveCatalog, isMultiDelete, nativeTranscript]);
   function show() {
     dialog.current?.showModal();
   }
@@ -275,6 +267,18 @@ export function Operations({
       );
     return gateway.operate!<T>({ ...base, ...request });
   }
+  function refreshAfter(request: Partial<OperationRequest> & { action: OperationAction }, result?: unknown) {
+    const { action } = request;
+    if (["packageInfo", "inspect", "backup", "trash", "planDelete", "planTrashProject", "planRepair"].includes(action))
+      return;
+    // Project safety checks happen in the native operation. Only the source
+    // whose records may have changed needs a new conversation list.
+    const source = request.provider ?? effectiveProvider;
+    if (action === "delete") {
+      onDeleteSettled?.(source, request.home ?? effectiveHome, (result as DeleteResult | undefined)?.affectedIds);
+    }
+    onRefresh([source]);
+  }
   async function run<T>(
     request: Partial<OperationRequest> & { action: OperationAction },
     done?: (result: T) => void,
@@ -297,43 +301,26 @@ export function Operations({
         setConfirmation(null);
         setPlan(null);
         if (["restore", "purge", "trashProject"].includes(request.action)) {
-          setActive({ action: "trash", ids: [] });
+          const target = {
+            provider: request.provider ?? effectiveProvider,
+            home: request.home ?? effectiveHome,
+          };
+          setActive({ action: "trash", ids: [], ...target });
+          setTrash(null);
           setTrash(
-            (await call<{ items: TrashItem[] }>({ action: "trash" })).items,
+            (await call<{ items: TrashItem[] }>({ action: "trash", ...target })).items,
           );
         } else {
           setActive(null);
           setTrash(null);
         }
-        if (
-          ![
-            "packageInfo",
-            "inspect",
-            "backup",
-            "trash",
-            "planDelete",
-            "planTrashProject",
-            "planRepair",
-          ].includes(request.action)
-        )
-          onRefresh();
+        refreshAfter(request, result);
       }
     } catch (e) {
       setError(String(e));
       setConfirmation(null);
       setPlan(null);
-      if (
-        ![
-          "packageInfo",
-          "inspect",
-          "backup",
-          "trash",
-          "planDelete",
-          "planTrashProject",
-          "planRepair",
-        ].includes(request.action)
-      )
-        onRefresh();
+      refreshAfter(request);
     } finally {
       locked.current = false;
       setRunning(false);
@@ -349,7 +336,7 @@ export function Operations({
     setSummaryError("");
     setRestoreFiles(false);
     setTarget("");
-    if (!packagePath.trim() || unavailable) {
+    if (page !== "import" || !packagePath.trim() || unavailable) {
       setSummaryBusy(false);
       return;
     }
@@ -380,7 +367,7 @@ export function Operations({
       current = false;
       clearTimeout(timer);
     };
-  }, [packagePath, provider, home, unavailable]);
+  }, [page, packagePath, provider, home, unavailable]);
   function maintenance(
     action: "repair" | "recover",
     overrideProvider?: Provider,
@@ -388,7 +375,7 @@ export function Operations({
   ) {
     const targetProv = overrideProvider ?? effectiveProvider;
     const targetHome =
-      overrideHome ?? catalogs?.[targetProv]?.home ?? effectiveHome;
+      overrideHome ?? sourceHome(targetProv);
     const isAg = targetProv === "antigravity";
     setActive({ action, ids: [], provider: targetProv, home: targetHome });
     setTrash(null);
@@ -523,72 +510,52 @@ export function Operations({
       onBusy(false);
     }
   }
-  async function planMultiDeleteGroup(index: number) {
+  async function planMultiDelete(index?: number) {
     if (locked.current) return;
     locked.current = true;
     setRunning(true);
     onBusy(true);
     setError("");
     try {
-      const targetRow = multiDeleteRows[index];
-      if (!targetRow || targetRow.status === "done") return;
-      const res = await call<DeletePlan>({
-        action: "planDelete",
-        provider: targetRow.group.provider,
-        home: targetRow.group.home,
-        ids: targetRow.group.ids,
-        batch: true,
-        permanent,
-        projectMode: "none",
-      });
-      setMultiDeleteRows((old) =>
-        old.map((r, idx) =>
-          idx === index ? { ...r, plan: res, status: "planned", message: "" } : r,
-        ),
+      const pending = multiDeleteRows.flatMap(({ group, status }, i) =>
+        status === "done" || (index === undefined ? status === "planned" : i !== index)
+          ? []
+          : [{ group, i, key: reviewHomeKey(group.home) }],
       );
-    } catch (e) {
-      setMultiDeleteRows((old) =>
-        old.map((r, idx) =>
-          idx === index ? { ...r, status: "error", message: String(e) } : r,
-        ),
-      );
-    } finally {
-      locked.current = false;
-      setRunning(false);
-      onBusy(false);
-    }
-  }
-  async function planAllMultiDelete() {
-    if (locked.current) return;
-    locked.current = true;
-    setRunning(true);
-    onBusy(true);
-    setError("");
-    let rows = [...multiDeleteRows];
-    try {
-      for (let i = 0; i < rows.length; i++) {
-        if (rows[i].status === "done" || rows[i].status === "planned") continue;
-        try {
-          const res = await call<DeletePlan>({
-            action: "planDelete",
-            provider: rows[i].group.provider,
-            home: rows[i].group.home,
-            ids: rows[i].group.ids,
-            batch: true,
-            permanent,
-            projectMode: "none",
-          });
-          rows = rows.map((r, idx) =>
-            idx === i ? { ...r, plan: res, status: "planned", message: "" } : r,
+      const reviewing = new Map<Provider, string>();
+      async function reviewNext() {
+        while (pending.length) {
+          const next = pending.findIndex(({ group, key }) =>
+            !reviewing.has(group.provider) &&
+            [...reviewing.values()].every((other) => key && other && key !== other),
           );
-          setMultiDeleteRows(rows);
-        } catch (e) {
-          rows = rows.map((r, idx) =>
-            idx === i ? { ...r, status: "error", message: String(e) } : r,
-          );
-          setMultiDeleteRows(rows);
+          if (next < 0) return; // The other worker will drain conflicting homes.
+          const [{ group, i, key }] = pending.splice(next, 1);
+          reviewing.set(group.provider, key);
+          try {
+            const plan = await call<DeletePlan>({
+              action: "planDelete",
+              provider: group.provider,
+              home: group.home,
+              ids: group.ids,
+              batch: true,
+              permanent,
+              projectMode: "none",
+            });
+            setMultiDeleteRows((rows) => rows.map((r, idx) =>
+              idx === i ? { ...r, plan, status: "planned", message: "" } : r,
+            ));
+          } catch (e) {
+            setMultiDeleteRows((rows) => rows.map((r, idx) =>
+              idx === i ? { ...r, plan: null, status: "error", message: String(e) } : r,
+            ));
+          } finally {
+            reviewing.delete(group.provider);
+          }
         }
       }
+      // Only independent read-only plans may overlap. Writes stay sequential.
+      await Promise.all([reviewNext(), reviewNext()]);
     } finally {
       locked.current = false;
       setRunning(false);
@@ -603,17 +570,19 @@ export function Operations({
     setError("");
     setLog("");
     let rows = [...multiDeleteRows];
-    let anyChanged = false;
+    const attempted = new Set<Provider>();
     try {
       for (let i = 0; i < rows.length; i++) {
         const row = rows[i];
         if (row.status === "done" || !row.plan) continue;
+        attempted.add(row.group.provider);
         rows = rows.map((r, idx) =>
           idx === i ? { ...r, status: "running", message: "" } : r,
         );
         setMultiDeleteRows(rows);
+        let receipt: DeleteResult | undefined;
         try {
-          const res = await call<{ message?: string }>({
+          const res = await call<DeleteResult>({
             action: "delete",
             provider: row.group.provider,
             home: row.group.home,
@@ -624,7 +593,7 @@ export function Operations({
             projectConfirmation: "",
             token: row.plan.token,
           });
-          anyChanged = true;
+          receipt = res;
           rows = rows.map((r, idx) =>
             idx === i
               ? {
@@ -642,6 +611,8 @@ export function Operations({
               : r,
           );
           setMultiDeleteRows(rows);
+        } finally {
+          onDeleteSettled?.(row.group.provider, row.group.home, receipt?.affectedIds);
         }
       }
       const failed = rows.filter((r) => r.status === "error").length;
@@ -662,7 +633,7 @@ export function Operations({
         );
       }
     } finally {
-      if (anyChanged) onRefresh();
+      if (attempted.size) onRefresh([...attempted]);
       locked.current = false;
       setRunning(false);
       onBusy(false);
@@ -700,7 +671,7 @@ export function Operations({
       if (errs.length) setError(errs.join("\n"));
       setConfirmation(null);
       setActive(null);
-      onRefresh();
+      onRefresh(groups.map((group) => group.provider));
     } finally {
       locked.current = false;
       setRunning(false);
@@ -777,8 +748,7 @@ export function Operations({
     const resolvedHome =
       singleGroup?.home ??
       next.home ??
-      catalogs?.[resolvedProvider]?.home ??
-      home;
+      sourceHome(resolvedProvider);
     const resolvedIds = singleGroup?.ids ?? next.ids;
     const resolvedCmd: Command = {
       ...next,
@@ -881,6 +851,8 @@ export function Operations({
     }
   }
   const importRequest = {
+    provider,
+    home,
     package: packagePath,
     target: originalIdentity && !restoreFiles ? "" : target,
     map: nativeTranscript ? false : map,
@@ -901,8 +873,9 @@ export function Operations({
       : mode === "copy"
         ? t("生成独立副本", "Create independent copies")
         : t("按来源智能合并", "Merge by origin");
+    const destination = home || `${providerNames[provider]} ${t("默认数据目录", "default data folder")}`;
     setConfirmation({
-      description: `${packagePath}\n→ ${home}\n${map || restoreFiles ? target : t("保留原项目路径", "Keep original project paths")}\n${identityPolicy}\n${restoreFiles ? t("还原项目文件：", "Restore project files: ") + conflict : t("仅导入对话", "Conversations only")}\n${t("请先退出目标客户端。", "Close the destination client first.")}`,
+      description: `${packagePath}\n→ ${destination}\n${map || restoreFiles ? target : t("保留原项目路径", "Keep original project paths")}\n${identityPolicy}\n${restoreFiles ? t("还原项目文件：", "Restore project files: ") + conflict : t("仅导入对话", "Conversations only")}\n${t("请先退出目标客户端。", "Close the destination client first.")}`,
       request: { action: "import", ...importRequest },
     });
     show();
@@ -1276,8 +1249,8 @@ export function Operations({
                       aria-pressed={effectiveProvider === p}
                       disabled={running}
                       onClick={() => {
-                        onProviderChange?.(p);
-                        const nextHome = catalogs?.[p]?.home ?? "";
+                        if (page !== "import") onProviderChange?.(p);
+                        const nextHome = sourceHome(p);
                         if (active.action === "trash") {
                           setActive({
                             action: "trash",
@@ -1322,6 +1295,12 @@ export function Operations({
         {error && (
           <p className="error operation-log" role="alert">
             {error}
+          </p>
+        )}
+        {deleteBlocked && !running && (
+          <p role="status">
+            {t("请等待删除后复查完成。若复查失败，请关闭此窗口并刷新对应来源。",
+              "Wait for the post-delete check. If it fails, close this window and refresh that source.")}
           </p>
         )}
         {log && <pre className="operation-log">{log}</pre>}
@@ -1514,7 +1493,7 @@ export function Operations({
                             (p) =>
                               p.canBackupFiles !== false &&
                               p.sessions.some(
-                                (s) => active.ids.includes(s.id) && !s.subagent,
+                                (s) => activeIds.has(s.id) && !s.subagent,
                               ),
                           )
                           .map((p) => p.id) || [],
@@ -1558,8 +1537,8 @@ export function Operations({
               <div className="backup-summary" role="status">
                 <strong>
                   {t(
-                    `本次备份 ${backupScope.length} 条对话`,
-                    `${backupScope.length} conversations in this backup`,
+                    `本次备份 ${backupMainCount + backupSubagentCount} 条对话`,
+                    `${backupMainCount + backupSubagentCount} conversations in this backup`,
                   )}
                 </strong>
                 <small>
@@ -1581,9 +1560,9 @@ export function Operations({
                 <div className="row">
                   <Button
                     variant="text"
-                    disabled={running || !allowedProjects.length}
+                    disabled={running || !allowedProjects.size}
                     onClick={() =>
-                      setProjects(allowedProjects.map((p) => p.id))
+                      setProjects([...allowedProjects])
                     }
                   >
                     {t("全选项目", "Select all projects")}
@@ -1606,10 +1585,10 @@ export function Operations({
                   <label key={p.id}>
                     <Input
                       type="checkbox"
-                      checked={selectedProjects.includes(p.id)}
+                      checked={selectedProjectSet.has(p.id)}
                       disabled={
                         running ||
-                        !allowedProjects.some((item) => item.id === p.id)
+                        !allowedProjects.has(p.id)
                       }
                       onChange={(e) =>
                         setProjects((old) =>
@@ -1743,8 +1722,8 @@ export function Operations({
                       </span>
                       {row.status !== "done" && (
                         <Button
-                          disabled={running}
-                          onClick={() => void planMultiDeleteGroup(idx)}
+                          disabled={running || unverified?.(row.group.provider)}
+                          onClick={() => void planMultiDelete(idx)}
                         >
                           {t("核对范围", "Review")} ({providerNames[row.group.provider]})
                         </Button>
@@ -1779,19 +1758,19 @@ export function Operations({
             <div className="row" style={{ justifyContent: "space-between" }}>
               <Button
                 disabled={
-                  running ||
+                  running || deleteBlocked ||
                   multiDeleteRows.every(
                     (r) => r.status === "done" || r.status === "planned",
                   )
                 }
-                onClick={() => void planAllMultiDelete()}
+                onClick={() => void planMultiDelete()}
               >
                 {t("逐组核对全部范围", "Review all scopes")}
               </Button>
               <Button
                 variant="danger"
                 disabled={
-                  running ||
+                  running || deleteBlocked ||
                   !multiDeleteRows.some((r) => r.status === "planned") ||
                   multiDeleteRows.some(
                     (r) => r.status !== "done" && r.status !== "planned",
@@ -1868,7 +1847,7 @@ export function Operations({
               </p>
             )}
             <Button
-              disabled={running}
+              disabled={running || deleteBlocked}
               onClick={() =>
                 void run<DeletePlan>(
                   {
@@ -1978,7 +1957,7 @@ export function Operations({
                 <Button
                   variant="danger"
                   disabled={
-                    running ||
+                    running || deleteBlocked ||
                     Boolean(plan.projectBlocked) ||
                     (projectMode === "permanent" &&
                       (!deleteNames ||

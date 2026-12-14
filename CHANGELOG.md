@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.0.1] - 2026-12-14（正式版 / Stable）
+
+- 按来源刷新对话列表，长对话分段加载。Codex 列表会预热本地索引，批量删除共用一个后台进程。执行前仍独立核验原文件和子代理关系，删除后在后台复查受影响的来源。[升级说明](docs/releases/v3.0.1.md)
+- Refresh one source at a time and load long conversations in pages. Codex lists warm a local index. Batch deletion shares one app server, independently verifies files and descendants, then rechecks affected sources in the background. [Release notes](docs/releases/v3.0.1.md)
+
 ## [3.0.0] - 2026-12-12（正式版 / Stable）
 
 - **PrismDeck 首个正式版**。六个来源的对话管理、实时测速、用量分析和本地检索进入稳定更新通道。新增 GPT-6.3 Astra 计费，修正 Codex 切换模型时的请求归属。用量查询复用 SQLite 连接和语句，实时监控忽略共享内存文件的变动。[升级和计费说明](docs/releases/v3.0.0.md)

@@ -30,6 +30,87 @@ test('bridge rejects invalid provider, missing home and relative paths',()=>{
  for(const body of [{provider:'unknown',home:homes.codex},{provider:'codex',home:'../outside'},{provider:'dsh',home:path.join(root,'artifacts/no-such-home')}]) assert.equal(request({action:'list',...body}).ok,false);
 });
 
+test('Codex parallel catalog keeps nested lineage, identities and escaped preview text stable', () => {
+ const base = path.join(root, 'artifacts'), home = fs.mkdtempSync(path.join(base, 'parallel-list-'));
+ const folder = path.join(home, 'sessions'), cwd = path.join(home, 'project');
+ fs.mkdirSync(folder);
+ const parent = crypto.randomUUID();
+ const ids = [parent, ...Array.from({length: 12}, () => crypto.randomUUID())];
+ try {
+  ids.forEach((id, i) => {
+   const meta = i ? {id, cwd, source:{subagent:{thread_spawn:{parent_thread_id:parent}}}} : {id, cwd, source:'cli'};
+   const msg = {type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:'prompt-'+i}]}};
+   const rows = [
+    JSON.stringify({type:'session_meta',payload:meta}),
+    JSON.stringify({type:'response_item',payload:{type:'function_call_output',output:'user message '.repeat(7000)}}),
+    JSON.stringify(msg).replace('response_item','response_\\u0069tem').replace('user','u\\u0073er').replace('message','m\\u0065ssage'),
+   ];
+   const file = path.join(folder, 'rollout-'+id+'.jsonl');
+   fs.writeFileSync(file, rows.join('\n')+'\n');
+   const time = new Date(Date.UTC(2026,10,1,0,i));
+   fs.utimesSync(file, time, time);
+  });
+  const list = () => request({action:'list',provider:'codex',home}).result.projects;
+  const projects = list();
+  assert.deepEqual(list(), projects);
+  assert.equal(projects.length, 1);
+  const [project] = projects;
+  assert.equal(project.sessions.length, ids.length);
+  for (const s of project.sessions.filter(s => s.id !== parent)) {
+   assert.equal(s.subagent, true);
+   assert.equal(s.parentId, parent);
+   assert.equal(s.parentTitle, 'prompt-0');
+  }
+  const preview = request({action:'preview',provider:'codex',home,projectId:project.id,id:ids[4]});
+  assert.equal(preview.ok, true, preview.error);
+  assert.deepEqual(preview.result.messages.map(m => m.text), ['prompt-4']);
+ } finally {
+  assert.equal(path.dirname(home),base);
+  fs.rmSync(home,{recursive:true});
+ }
+});
+
+test('Codex indexed preview rechecks project membership and refuses an out-of-home indexed rollout', () => {
+ const {DatabaseSync} = require('node:sqlite');
+ const base = path.join(root,'artifacts'), work = fs.mkdtempSync(path.join(base,'indexed-reader-'));
+ const home = path.join(work, 'home'), id = crypto.randomUUID();
+ const dir = path.join(home, 'sessions'), cwd = path.join(work, 'project');
+ const file = path.join(dir, 'rollout-'+id+'.jsonl'), other = path.join(work, 'foreign.jsonl');
+ fs.mkdirSync(dir, {recursive:true});
+ const body = text => [
+  {type:'session_meta',payload:{id,cwd,source:'cli'}},
+  {type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text}]}}
+ ].map(row=>JSON.stringify(row)).join('\n')+'\n';
+ const registry = key => fs.writeFileSync(path.join(home,'.codex-global-state.json'),
+   JSON.stringify({'local-projects':{[key]:{name:key,rootPaths:[cwd]}}}));
+ const database = path.join(home,'state_5.sqlite');
+ function index(p) {
+  const db = new DatabaseSync(database);
+  try {
+   db.exec('CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, rollout_path TEXT, cwd TEXT)');
+   db.prepare('INSERT OR REPLACE INTO threads VALUES(?,?,?)').run(id,p,cwd);
+  } finally { db.close(); }
+ }
+ try {
+  fs.writeFileSync(file,body('original'));
+  fs.writeFileSync(other,body('unrelated'));
+  registry('first');
+  index(file);
+  const read = (projectId, sessionPath=file) => request({provider:'codex',action:'preview',home,projectId,id,sessionPath});
+  assert.equal(read('first').result.messages[0].text,'original');
+  assert.equal(read('first').result.cacheHit,true);
+  registry('second');
+  assert.equal(read('first').ok,false);
+  assert.equal(read('second').result.messages[0].text,'original');
+  fs.unlinkSync(file);
+  index(other);
+  assert.equal(read('second',other).ok,false);
+ } finally {
+  assert.equal(path.dirname(work),base);
+  fs.rmSync(work,{recursive:true});
+ }
+});
+
 test('Codex zstd preview reads Node-produced frames and preserves compressed source files',()=>{
  const base=path.join(root,'artifacts');
  const home=fs.mkdtempSync(path.join(base,'desktop-read-zstd-'));
@@ -93,6 +174,10 @@ test('Codex preview cache reuses decompressed pages and invalidates when the sou
   const first=request({...args,offset:0});assert.equal(first.ok,true,first.error);assert.equal(first.result.cacheHit,false);
   assert.equal(first.result.navigation.length,40);assert.equal(first.result.navigation[39].index,78);assert.equal(first.result.navigation[39].answer,'cache-message-79');
   const later=request({...args,offset:60});assert.equal(later.ok,true,later.error);assert.equal(later.result.cacheHit,true);assert.equal(later.result.revision,first.result.revision);assert.equal(later.result.messages[0].text,'cache-message-60');
+  const compact=request({...args,offset:60,omitNavigation:true});
+  assert.deepEqual(compact.result,{...later.result,navigation:[]});
+  assert.equal(request({...args,offset:80,omitNavigation:true}).result.messages.length,0);
+  assert.deepEqual(request({...args,offset:0,omitNavigation:true}).result.navigation,first.result.navigation);
   const reopened=request({...args,offset:0});assert.equal(reopened.result.cacheHit,true);
   events.push({type:'response_item',payload:{type:'message',role:'user',content:[{type:'text',text:'new question'}]}});write();
   const changed=request({...args,offset:0});assert.equal(changed.ok,true,changed.error);assert.notEqual(changed.result.revision,first.result.revision);assert.equal(changed.result.cacheHit,false);assert.equal(changed.result.total,81);

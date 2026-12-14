@@ -77,26 +77,32 @@ function readSummaryDatabase(file, query) {
   throw new Error('Antigravity index changed while reading. Refresh the list.');
 }
 
-function summaryRows(home) {
+function summaryRows(home, selectIds) {
   const file = path.join(home, 'conversation_summaries.db');
-  if (!regular(file)) return [];
+  if (!regular(file)) return { rows:[] };
   return readSummaryDatabase(file, db => {
     const columns = new Set(db.prepare('pragma table_info(conversation_summaries)').all().map(row => row.name));
     if (!columns.has('conversation_id')) throw new Error('Unrecognized Antigravity summary database.');
     const fields = ['conversation_id','title','last_modified_time','workspace_uris','project_id','parent_conversation_id','step_count'];
     const select = fields.map(name => columns.has(name) ? name : 'NULL AS ' + name).join(',');
     const rows = db.prepare('SELECT ' + select + ' FROM conversation_summaries').all();
+    // Collect BOTH parent sources before applying the display fallback. Even a
+    // conflicting edge must participate in the deletion scope.
+    const edges = selectIds && rows.map(r => ({id:r.conversation_id, parent:r.parent_conversation_id}));
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_parents'").get()) {
-      const parents = new Map(db.prepare('SELECT conversation_id,parent_id FROM conversation_parents').all()
-        .map(row => [row.conversation_id,row.parent_id]));
+      const parents = new Map();
+      for (const row of db.prepare('SELECT conversation_id,parent_id FROM conversation_parents').iterate()) {
+        parents.set(row.conversation_id,row.parent_id);
+        if (edges) edges.push({id:row.conversation_id,parent:row.parent_id});
+      }
       for (const row of rows) row.parent_conversation_id ||= parents.get(row.conversation_id);
     }
-    if (db.prepare("SELECT 1 FROM sqlite_master WHERE name='conversations_fts'").get() &&
+    if (!selectIds && db.prepare("SELECT 1 FROM sqlite_master WHERE name='conversations_fts'").get() &&
         db.prepare('pragma table_info(conversations_fts)').all().some(row => row.name === 'archived')) {
       const archived = new Set(db.prepare('SELECT DISTINCT conversation_id FROM conversations_fts WHERE archived=1').all().map(r => r.conversation_id));
       for (const row of rows) row.archived = archived.has(row.conversation_id);
     }
-    return rows;
+    return {rows, selected:selectIds && new Set(selectIds(edges))};
   });
 }
 
@@ -127,13 +133,18 @@ function workspace(row) {
   return {uris, projectId:row.project_id || 'workspace:' + digest(JSON.stringify([...new Set(uris)].sort()))};
 }
 
-function catalog(home, lang) {
+function catalog(home, lang, selectIds) {
   const warnings = [], projects = new Map(), steps = new Map();
   const dir = path.join(home, 'conversations');
   if (!safeDirectory(dir)) return { home, provider:'antigravity', projects:[], warnings:[tr(lang, 'No conversations folder found.', '未找到 conversations 目录。')], steps };
-  let summaries;
-  try { summaries = new Map(summaryRows(home).map(row => [row.conversation_id, row])); }
+  let summaries, selected;
+  try {
+    const result = summaryRows(home, selectIds);
+    selected = result.selected;
+    summaries = new Map(result.rows.map(row => [row.conversation_id, row]));
+  }
   catch (error) {
+    if (selectIds) throw error;
     warnings.push(tr(lang, 'Could not read the Antigravity index: ', '无法读取 Antigravity 索引：') + error.message);
     summaries = new Map();
   }
@@ -153,7 +164,7 @@ function catalog(home, lang) {
     for (const uri of uris) project.roots.add(uri);
     let archived = Boolean(row.archived), title = row.title || id;
     const annotation = path.join(annotations, id + '.pbtxt');
-    if (hasAnnotations && regular(annotation)) {
+    if (hasAnnotations && regular(annotation) && (!selected || selected.has(id))) {
       const data = fs.readFileSync(annotation, 'utf8');
       const flag = /^\s*archived:\s*(true|false)\s*$/m.exec(data);
       if (flag) archived = flag[1] === 'true';
@@ -173,8 +184,8 @@ function catalog(home, lang) {
     warnings.push(tr(lang, 'Some index entries have no local conversation file.', '部分索引记录缺少本地会话文件。'));
   for (const project of projects.values()) {
     const roots = [...project.roots];
-    project.workspaceRoots = [...new Set(roots.map(uri => localPath(uri) || uri))];
     const localRoots = roots.map(localPath);
+    project.workspaceRoots = [...new Set(roots.map((uri, i) => localRoots[i] || uri))];
     const singleRoot = localRoots.length > 0 && localRoots.every(dir => {
       if (!dir || !localRoots[0]) return false;
       if (dir === localRoots[0]) return true;
@@ -183,15 +194,21 @@ function catalog(home, lang) {
     project.path = singleRoot ? localRoots[0] : '';
     project.title = project.path ? path.basename(project.path) || project.path : project.workspaceRoots.join(' · ') ||
       (project.id.startsWith('workspace:') ? tr(lang, 'Unassigned', '未分配项目') : project.id);
-    project.canBackupFiles = eligibleRoot(project.path, home);
+    project.canBackupFiles = (!selected || project.sessions.some(s => selected.has(s.id))) && eligibleRoot(project.path, home);
     project.sessions.sort((a, b) => b.updated.localeCompare(a.updated) || a.id.localeCompare(b.id));
     delete project.roots;
   }
-  return { provider:'antigravity', home, warnings, projects:[...projects.values()].sort((a,b) => a.title.localeCompare(b.title)), steps };
+  return { provider:'antigravity', home, warnings, projects:[...projects.values()].sort((a,b) => a.title.localeCompare(b.title)), steps, selected };
 }
 
 function list(home, lang = 'en') {
-  const { steps, ...result } = catalog(resolveHome(home), lang);
+  const { steps, selected, ...result } = catalog(resolveHome(home), lang);
+  return result;
+}
+
+function deletionCatalog(home, lang = 'en', selectIds) {
+  const result = catalog(resolveHome(home), lang, selectIds);
+  if (!result.selected) throw new Error('Native SQLite conversation storage is required for deletion.');
   return result;
 }
 
@@ -223,8 +240,11 @@ function supplementTranscript(home, session, seen, rows) {
     const missing = readSummaryDatabase(session.path, db => {
       const identity = db.prepare('SELECT DISTINCT cascade_id FROM trajectory_meta').all();
       if (identity.length !== 1 || identity[0].cascade_id !== session.id) return null;
-      return db.prepare('SELECT idx, step_type, step_format FROM steps ORDER BY idx').all()
-        .filter(step => !seen.has(step.idx));
+      const missing = [];
+      for (const step of db.prepare('SELECT idx, step_type, step_format FROM steps ORDER BY idx').iterate()) {
+        if (!seen.has(step.idx)) missing.push(step);
+      }
+      return missing;
     });
     if (!missing) return null;
     const roles = new Map();
@@ -333,7 +353,7 @@ async function preview(home, session, expectedSteps, offset, lang, emit) {
 // The project lookup is restricted to the selected ID. Both SQLite sidecars
 // and both transcript choices participate even when they do not exist yet.
 function previewIdentity(request, home) {
-  if (!uuid.test(request.id) || !safeDirectory(path.join(home,'conversations'))) throw new Error('Conversation is missing.');
+  if (typeof request.id !== 'string' || !uuid.test(request.id) || !safeDirectory(path.join(home,'conversations'))) throw new Error('Conversation is missing.');
   const base = path.join(home,'conversations',request.id);
   const file = regular(base + '.db') ? base + '.db' : base + '.pb';
   if (!regular(file) || (request.sessionPath && !samePath(file,request.sessionPath))) throw new Error('Conversation is missing or changed.');
@@ -358,7 +378,9 @@ function previewIdentity(request, home) {
       row = readSummaryDatabase(summary, db => {
         const columns = new Set(db.prepare('PRAGMA table_info(conversation_summaries)').all().map(r=>r.name));
         const fields = ['workspace_uris','project_id','step_count'].map(k=>columns.has(k) ? k : 'NULL AS '+k);
-        return db.prepare('SELECT '+fields.join(',')+' FROM conversation_summaries WHERE conversation_id=?').get(request.id);
+        const matches = db.prepare('SELECT '+fields.join(',')+' FROM conversation_summaries WHERE conversation_id=? COLLATE BINARY LIMIT 2').all(request.id);
+        if (matches.length > 1) throw new Error('Ambiguous Antigravity conversation identity.');
+        return matches[0];
       });
     } catch (error) {
       // The catalog can still expose exported transcripts as unassigned when
@@ -372,8 +394,17 @@ function previewIdentity(request, home) {
 }
 
 async function read(request) {
-  const home = resolveHome(request.home), lang = request.language || 'zh';
-  if (request.action === 'list') return list(home, lang);
+  const lang = request.language || 'zh';
+  if (request.action === 'list') return list(request.home, lang);
+  const home = resolveHome(request.home);
+  // Resolve just the selected session, as streamPreview does. Keep the ordinary
+  // catalog fallback for unassigned exports with a missing or unreadable index.
+  if (request.action === 'preview' && request.projectId !== workspace({}).projectId) {
+    const {session, steps} = previewIdentity(request, home);
+    const annotations = path.join(home, 'annotations');
+    if (safeDirectory(annotations)) regular(path.join(annotations, session.id + '.pbtxt'));
+    return preview(home, session, steps, request.offset ?? 0, lang);
+  }
   const result = catalog(home, lang);
   const project = result.projects.find(p => p.id === request.projectId);
   if (!project) throw new Error(tr(lang,'Project changed. Refresh the list.','项目已变更，请刷新列表。'));
@@ -385,7 +416,7 @@ async function read(request) {
   return preview(home, session, result.steps.get(session.id), request.offset ?? 0, lang);
 }
 
-module.exports = { list, read, resolveHome, readSummaryDatabase };
+module.exports = { list, read, resolveHome, readSummaryDatabase, deletionCatalog };
 
 if (require.main === module) {
   (async () => {

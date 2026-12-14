@@ -39,7 +39,22 @@ internal static class CodexCatalog
 		return Build(sessions, ResolveCodexHome());
 	}
 
-	public static CatalogResult Build(List<SessionInfo> sessions, string codexHome)
+	// A single native index snapshot supplies titles, paths and grouping for
+	// this request. Destructive checks still read live SQLite edges separately.
+	internal static CatalogResult ScanDesktop(string home, bool desktopList = false,
+		ConversationStorage.DeletionHeaders deletionHeaders = null)
+	{
+		var database = WinSqliteMaintenance.FindActiveDatabase(home);
+		var snapshot = string.IsNullOrWhiteSpace(database) ? new List<DbThread>() : WinSqliteReader.ReadThreads(database);
+		var titles = ReadSessionIndex(Path.Combine(home, "session_index.jsonl"));
+		var sessions = NativeSessionCatalog.Scan(home, desktopList, !desktopList, deletionHeaders, snapshot, titles);
+		return Build(sessions, home, snapshot, titles);
+	}
+
+	public static CatalogResult Build(List<SessionInfo> sessions, string codexHome) => Build(sessions, codexHome, null);
+
+	private static CatalogResult Build(List<SessionInfo> sessions, string codexHome, List<DbThread> snapshot,
+		Dictionary<string, string> titles = null)
 	{
 		CatalogResult catalogResult = new CatalogResult();
 		catalogResult.Projects = new List<ProjectGroup>();
@@ -50,17 +65,25 @@ internal static class CodexCatalog
 		string statePath = Path.Combine(text, ".codex-global-state.json");
 		string path = Path.Combine(text, "session_index.jsonl");
 		int num = ApplyRolloutMetadata(sessions, text);
-		ApplyIndexedParentRelationships(sessions, text);
         var currentPaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        string activeDatabase = WinSqliteMaintenance.FindActiveDatabase(text);
-        if (!string.IsNullOrWhiteSpace(activeDatabase))
-            foreach (var thread in WinSqliteReader.ReadThreads(activeDatabase))
-                if (!string.IsNullOrWhiteSpace(thread.Id) && !string.IsNullOrWhiteSpace(thread.RolloutPath)) currentPaths[thread.Id] = TextHelpers.CanonicalPath(RolloutStorage.ResolveExistingPath(TextHelpers.StripExtendedPrefix(thread.RolloutPath)));
+        if (snapshot == null)
+        {
+            string activeDatabase = WinSqliteMaintenance.FindActiveDatabase(text);
+            if (!string.IsNullOrWhiteSpace(activeDatabase)) snapshot = WinSqliteReader.ReadThreads(activeDatabase);
+        }
+        if (snapshot != null)
+        {
+            ApplyIndexedParentRelationships(sessions, snapshot);
+            foreach (var thread in snapshot)
+                if (!string.IsNullOrWhiteSpace(thread.Id) && !string.IsNullOrWhiteSpace(thread.RolloutPath)) currentPaths[thread.Id] = thread.RolloutPath;
+        }
 		var dictionary = sessions.Where(s => !string.IsNullOrWhiteSpace(s.ThreadId))
 			.GroupBy(s => s.ThreadId, StringComparer.OrdinalIgnoreCase)
-			.ToDictionary(g => g.Key, g => CodexRolloutHistory.SelectHead(text, g,
-				currentPaths.TryGetValue(g.Key, out string p) ? p : null), StringComparer.OrdinalIgnoreCase);
-		Dictionary<string, string> dictionary2 = ReadSessionIndex(path);
+			.ToDictionary(g => g.Key, g => g.Count() == 1 ? g.First() : CodexRolloutHistory.SelectHead(text, g,
+				currentPaths.TryGetValue(g.Key, out string p)
+					? TextHelpers.CanonicalPath(RolloutStorage.ResolveExistingPath(TextHelpers.StripExtendedPrefix(p))) : null),
+				StringComparer.OrdinalIgnoreCase);
+		Dictionary<string, string> dictionary2 = titles ?? ReadSessionIndex(path);
 		catalogResult2.UsedCodexIndex = num > 0 && dictionary2.Count > 0;
 		foreach (SessionInfo value4 in dictionary.Values)
 		{
@@ -69,6 +92,17 @@ internal static class CodexCatalog
 				value4.Title = value;
 			}
 		}
+		return GroupProjects(statePath, dictionary.Values, catalogResult2);
+	}
+
+	internal static string IndexedProjectId(string home, SessionInfo session)
+	{
+		return GroupProjects(Path.Combine(home, ".codex-global-state.json"), new[] { session },
+			new CatalogResult()).Projects.SingleOrDefault()?.ProjectId;
+	}
+
+	private static CatalogResult GroupProjects(string statePath, IEnumerable<SessionInfo> sessions, CatalogResult catalogResult2)
+	{
 		ReadDesktopProjects(statePath, out var definitions, out var projectless, out var assignments);
 		Dictionary<string, ProjectGroup> dictionary3 = new Dictionary<string, ProjectGroup>(StringComparer.OrdinalIgnoreCase);
 		foreach (ProjectDefinition item in definitions)
@@ -83,7 +117,12 @@ internal static class CodexCatalog
 				Sessions = new List<SessionInfo>()
 			};
 		}
-		foreach (SessionInfo session in dictionary.Values)
+		// Canonicalize each root once and keep the same longest-root priority,
+		// including the original order for ties and projects with multiple roots.
+		var orderedRoots = definitions.Select(d => new {
+			d.Id, Paths = d.RootPaths.Select(TextHelpers.CanonicalPath).Where(p => p.Length > 0).ToArray()
+		}).Where(d => d.Paths.Length > 0).OrderByDescending(d => d.Paths.Max(p => p.Length)).ToArray();
+		foreach (SessionInfo session in sessions)
 		{
 			ProjectGroup value2 = null;
 			if (assignments.TryGetValue(session.ThreadId, out var value3))
@@ -92,10 +131,10 @@ internal static class CodexCatalog
 			}
 			if (value2 == null && !projectless.Contains(session.ThreadId))
 			{
-				ProjectDefinition projectDefinition = (from x in definitions
-					where x.RootPaths.Any((string root) => TextHelpers.IsWithin(session.Cwd, root))
-					orderby x.RootPaths.Max((string root) => TextHelpers.CanonicalPath(root).Length) descending
-					select x).FirstOrDefault();
+				string cwd = TextHelpers.CanonicalPath(session.Cwd);
+				var projectDefinition = orderedRoots.FirstOrDefault(d => d.Paths.Any(root =>
+					string.Equals(cwd, root, StringComparison.OrdinalIgnoreCase) ||
+					cwd.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase)));
 				if (projectDefinition != null)
 				{
 					dictionary3.TryGetValue(projectDefinition.Id, out value2);
@@ -152,34 +191,16 @@ internal static class CodexCatalog
 		return catalogResult2;
 	}
 
-	private static void ApplyIndexedParentRelationships(IEnumerable<SessionInfo> sessions, string codexHome)
+	private static void ApplyIndexedParentRelationships(IEnumerable<SessionInfo> sessions, IEnumerable<DbThread> threads)
 	{
-		try
+		var indexed = new Dictionary<string, DbThread>(StringComparer.OrdinalIgnoreCase);
+		foreach (var thread in threads)
+			if (!string.IsNullOrWhiteSpace(thread?.Id) && !indexed.ContainsKey(thread.Id)) indexed.Add(thread.Id, thread);
+		foreach (var session in sessions)
 		{
-			string databasePath = WinSqliteMaintenance.FindActiveDatabase(codexHome);
-			if (string.IsNullOrWhiteSpace(databasePath) || !File.Exists(databasePath))
-			{
-				return;
-			}
-			Dictionary<string, DbThread> indexed = WinSqliteReader.ReadThreads(databasePath).Where((DbThread item) => item != null && !string.IsNullOrWhiteSpace(item.Id)).GroupBy((DbThread item) => item.Id, StringComparer.OrdinalIgnoreCase).ToDictionary((IGrouping<string, DbThread> group) => group.Key, (IGrouping<string, DbThread> group) => group.First(), StringComparer.OrdinalIgnoreCase);
-			foreach (SessionInfo session in sessions ?? Enumerable.Empty<SessionInfo>())
-			{
-				if (session == null || string.IsNullOrWhiteSpace(session.ThreadId) || !indexed.TryGetValue(session.ThreadId, out DbThread thread))
-				{
-					continue;
-				}
-				if (thread.IsSubagent || !string.IsNullOrWhiteSpace(thread.ParentThreadId))
-				{
-					session.IsSubagent = true;
-				}
-				if (!string.IsNullOrWhiteSpace(thread.ParentThreadId))
-				{
-					session.ParentThreadId = thread.ParentThreadId;
-				}
-			}
-		}
-		catch
-		{
+			if (string.IsNullOrWhiteSpace(session?.ThreadId) || !indexed.TryGetValue(session.ThreadId, out var thread)) continue;
+			if (thread.IsSubagent || !string.IsNullOrWhiteSpace(thread.ParentThreadId)) session.IsSubagent = true;
+			if (!string.IsNullOrWhiteSpace(thread.ParentThreadId)) session.ParentThreadId = thread.ParentThreadId;
 		}
 	}
 
@@ -204,6 +225,13 @@ internal static class CodexCatalog
 		JavaScriptSerializer javaScriptSerializer = JsonSerialization.NewSerializer();
 		foreach (SessionInfo session in sessions)
 		{
+			// NativeSessionCatalog has already parsed this header, including nested
+			// parent IDs. Do not reopen the file and overwrite those relationships.
+			if (session.MetadataVerified)
+			{
+				if (!session.Compressed) num++;
+				continue;
+			}
 			string text = ResolveSessionPath(session, codexHome);
 			if (string.IsNullOrWhiteSpace(text) || !File.Exists(text))
 			{
@@ -298,7 +326,7 @@ internal static class CodexCatalog
 		return num;
 	}
 
-	private static void ApplySubagentLabels(ProjectGroup project)
+	internal static void ApplySubagentLabels(ProjectGroup project)
 	{
 		if (project?.Sessions == null)
 		{
@@ -326,7 +354,7 @@ internal static class CodexCatalog
 		}
 	}
 
-	private static string ResolveSubagentPurpose(string source, string sessionPath)
+	internal static string ResolveSubagentPurpose(string source, string sessionPath)
 	{
 		if ((source ?? string.Empty).IndexOf("guardian", StringComparison.OrdinalIgnoreCase) >= 0)
 		{

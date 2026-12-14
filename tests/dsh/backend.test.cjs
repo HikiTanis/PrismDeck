@@ -38,6 +38,119 @@ test('scan separates native archive state and decodes all concatenated frames', 
   assert.match(p, /中文问题/); assert.match(p, /助手回复/);
   assert.match(api.preview(f.home, 'old').text, /助手回复/);
 });
+test('listing reads only a prefix of large plain and multi-frame logs but previews retain the tail', t => {
+  const f = fixture(t);
+  const targets = [
+    path.join(f.home, 'sessions/--E-test--/parent/session.v4.jsonl.zstd'),
+    path.join(f.home, 'sessions/--E-test--/old/session.v4.jsonl'),
+  ];
+  const body = require('node:crypto').randomBytes(65536).toString('hex');
+  const tail = Buffer.from(JSON.stringify({ type: 'assistant/message', data: { content: body + '完整结尾' } }) + '\n');
+  for (const file of targets) fs.appendFileSync(file, file.endsWith('.zstd') ? z.zstdCompressSync(tail) : tail);
+  const readAll = fs.readFileSync, read = fs.readSync, open = fs.openSync;
+  const descriptors = new Map(), counts = new Map();
+  fs.openSync = (file, ...args) => {
+    const fd = open(file, ...args);
+    if (targets.includes(file)) descriptors.set(fd, file);
+    else descriptors.delete(fd);
+    return fd;
+  };
+  fs.readSync = (fd, ...args) => {
+    const n = read(fd, ...args), file = descriptors.get(fd);
+    if (file) counts.set(file, (counts.get(file) || 0) + n);
+    return n;
+  };
+  fs.readFileSync = (file, ...args) => {
+    assert.ok(!targets.includes(file), 'unexpected full log read');
+    return readAll(file, ...args);
+  };
+  try {
+    const s = api.scan(f.home);
+    assert.deepEqual(s.errors, []);
+    assert.equal(s.rows.length, 4);
+    for (const file of targets) assert.equal(counts.get(file), 8192);
+  } finally {
+    fs.openSync = open; fs.readSync = read; fs.readFileSync = readAll;
+  }
+  for (const id of ['old', 'parent']) assert.match(api.preview(f.home, id).text, /完整结尾/);
+});
+test('v4 headers spanning large probes or split UTF-8 frames stay validated', t => {
+  const f = fixture(t), dir = f.session('long');
+  const file = path.join(dir, 'session.v4.jsonl.zstd');
+  const h = { type: 'session', version: 4, id: 'long', createdAt: 1, cwd: 'E:/项目',
+    extra: require('node:crypto').randomBytes(20000).toString('hex') };
+  const header = Buffer.from('\n' + JSON.stringify(h) + '\n');
+  const split = header.indexOf('项') + 1;
+  fs.writeFileSync(file, Buffer.concat([z.zstdCompressSync(header.subarray(0, split)), z.zstdCompressSync(header.subarray(split))]));
+  assert.deepEqual(api.readLog(file, true), [h]);
+  assert.deepEqual(api.readLog(file), [h]);
+  fs.writeFileSync(file, z.zstdCompressSync(header));
+  assert.deepEqual(api.readLog(file, true), [h]);
+  fs.writeFileSync(file, z.zstdCompressSync(Buffer.from(JSON.stringify({ ...h, version: 5 }))));
+  assert.throws(() => api.readLog(file, true), /v4/);
+  assert.throws(() => api.plan(f.home, ['parent'], 'trash'), /扫描错误/);
+});
+test('workspace indexes distinguish repeated slots, multiple owners, and ambiguous paths', t => {
+  const f = fixture(t), data = f.read();
+  data.tables.workspaces.w.sessionIds.push('parent');
+  data.tables.workspaces.b = { title: '同路径', path: 'E:/test/.', sessionIds: [] };
+  data.global.workspaceIds.push('b');
+  f.write(data);
+  f.session('orphan');
+  f.session('a-first', 'z-late'); f.session('z-late', 'child');
+  f.session('cycle-a', 'cycle-b'); f.session('cycle-b', 'cycle-a');
+  const s = api.scan(f.home);
+  assert.deepEqual(s.errors, []);
+  const owners = new Map(s.rows.map(row => [row.id, row.owner]));
+  assert.equal(owners.get('parent'), 'w');
+  assert.equal(owners.get('a-first'), 'w');
+  for (const id of ['orphan', 'cycle-a', 'cycle-b']) assert.equal(owners.get(id), '');
+  data.tables.workspaces.b.sessionIds.push('parent');
+  f.write(data);
+  assert.match(api.scan(f.home).errors.join('\n'), /多个工作区/);
+  assert.throws(() => api.plan(f.home, ['old'], 'trash'), /扫描错误/);
+});
+test('desktop preview scopes header reads to the selected ancestry and validates the path', t => {
+  const f = fixture(t), full = api.scan(f.home);
+  const expected = full.rows.find(row => row.id === 'grandchild');
+  const old = fs.readFileSync, opened = [];
+  fs.readFileSync = function(file, ...args) {
+    if (String(file).includes('session.v4.jsonl')) opened.push(path.basename(path.dirname(file)));
+    return old.call(this, file, ...args);
+  };
+  try {
+    const result = api.scan(f.home, {targetId:'grandchild',includeTrash:false});
+    assert.deepEqual(result.rows.find(row => row.id === expected.id), expected);
+    assert.deepEqual(new Set(opened), new Set(['parent','child','grandchild']));
+    const options = {messagesOnly:true,sessionPath:path.join(f.home, expected.file)};
+    const messages = api.preview(f.home, expected.id, options);
+    assert.equal(messages.text, undefined);
+    assert.deepEqual(messages.messages, api.preview(f.home, expected.id).messages);
+    assert.throws(() => api.preview(f.home, 'child', options), /路径发生变化/);
+    assert.ok(!opened.includes('old'));
+  } finally { fs.readFileSync = old; }
+  fs.mkdirSync(path.join(f.home,'sessions','duplicate','grandchild'), {recursive:true});
+  assert.throws(() => api.preview(f.home, 'grandchild'), /重复目录/);
+});
+test('scope checks skip unrelated trash manifests but never bypass recovery before mutation', t => {
+  const f = fixture(t), folder = path.join(f.home,'conversation-manager-trash','1234567890123-00000000-0000-0000-0000-000000000001');
+  fs.mkdirSync(folder, {recursive:true});
+  const manifest = path.join(folder,'manifest.json');
+  fs.writeFileSync(manifest, 'invalid');
+  const original = fs.readFileSync;
+  let reads = 0;
+  fs.readFileSync = function(file, ...args) {
+    if (file === manifest) reads++;
+    return original.call(this, file, ...args);
+  };
+  try {
+    const p = api.plan(f.home, ['parent'], 'trash');
+    assert.equal(p.count, 3);
+    assert.equal(reads, 0);
+    assert.throws(() => api.change(f.home, ['parent'], 'trash', p.token, offline), /中断或损坏/);
+    assert.ok(reads > 0);
+  } finally { fs.readFileSync = original; }
+});
 test('archive and unarchive preserve order, unknown fields, content and remove pin', t => {
   const f = fixture(t), before = f.read();
   change(f, ['parent'], 'archive');
@@ -88,6 +201,30 @@ test('unsafe paths and junctions are refused', t => {
   t.after(() => fs.rmSync(external, { force: true, recursive: true }));
   fs.symlinkSync(external, path.join(f.home, 'sessions', 'linked'), 'junction');
   assert.throws(() => api.safe(f.home, 'sessions/linked/target'), /链接|联接/);
+});
+test('Windows transient rename conflicts retry but never replace a new destination', {skip:process.platform !== 'win32'}, t => {
+  const { home } = fixture(t);
+  const source = path.join(home, 'staged'), target = path.join(home, 'moved');
+  fs.mkdirSync(source);
+  const rename = fs.renameSync;
+  let attempts = 0;
+  fs.renameSync = (from, to) => {
+    if (++attempts === 1) throw Object.assign(Error('file in use'), { code: 'EPERM' });
+    if (attempts === 3) {
+      fs.mkdirSync(to);
+      fs.writeFileSync(path.join(to, 'new'), 'another writer');
+      throw Object.assign(Error('busy'), { code: 'EBUSY' });
+    }
+    return rename(from, to);
+  };
+  try {
+    api.moveEntry(home, source, target);
+    assert.equal(attempts, 2);
+    assert.throws(() => api.moveEntry(home, target, source), /已存在/);
+    assert.equal(attempts, 3);
+    assert.equal(fs.readFileSync(path.join(source, 'new'), 'utf8'), 'another writer');
+    assert.ok(fs.existsSync(target));
+  } finally { fs.renameSync = rename; }
 });
 test('mid-move failure rolls back sessions and registry', t => {
   const f = fixture(t), before = f.read(), original = fs.renameSync;

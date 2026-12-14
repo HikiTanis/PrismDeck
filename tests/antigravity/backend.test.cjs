@@ -70,6 +70,24 @@ test('selects the full transcript, deduplicates steps, filters tool/thinking rec
   await assert.rejects(f.call('preview',{offset:-1}));
 });
 
+test('a paged preview checks the selected project without enumerating other sessions', async t => {
+  const f = fixture(t);
+  const readdir = fs.readdirSync;
+  try {
+    f.db.prepare('UPDATE conversation_summaries SET step_count=1').run();
+    fs.writeFileSync(path.join(f.logs,'transcript.jsonl'), JSON.stringify({step_index:0,type:'USER_INPUT',content:'one'}));
+    fs.readdirSync = function(dir, ...args) {
+      assert.notEqual(path.resolve(dir),path.join(f.home,'conversations'));
+      return readdir.call(this,dir,...args);
+    };
+    assert.equal((await f.call('preview')).messages[0].text,'one');
+    const changed = randomUUID();
+    f.db.prepare('UPDATE conversation_summaries SET project_id=?').run(changed);
+    await assert.rejects(f.call('preview'), /Project changed/);
+    assert.equal((await f.call('preview',{projectId:changed})).total,1);
+  } finally { fs.readdirSync = readdir; f.db.close(); }
+});
+
 test('marks incomplete exports and handles omitted logs and multiple workspace roots', async t => {
   const f = fixture(t);
   try {

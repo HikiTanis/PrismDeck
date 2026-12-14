@@ -3,6 +3,9 @@ import { CockpitView } from "./CockpitView";
 import { UsageHistoryView } from "./UsageHistoryView";
 import { SearchView, SettingsAndPrivacyView } from "./SearchAndPrivacyView";
 import { Icon } from "./components/Icon";
+import { VaultList } from "./components/VaultList";
+import { useProjectStorage } from "./useProjectStorage";
+import { useVaultCatalogs } from "./useVaultCatalogs";
 import { Operations, type Command } from "./Operations";
 import { Updates } from "./Updates";
 import { version as appVersion } from "../package.json";
@@ -25,10 +28,11 @@ import { gateway as nativeGateway } from "./gateway";
 import { demoGateway } from "./demo";
 import {
   UNLINKED_PROJECT_KEY,
-  buildUnifiedVault,
   filterUnifiedSessions,
   isWritableProvider,
+  matchesSessionPath,
   normalizeWorkspacePath,
+  resolveTranscript,
   summarizeSelection,
   type UnifiedSession,
 } from "./unifiedVault";
@@ -37,9 +41,7 @@ import {
   providers,
   providerColors,
   providerNames,
-  type StorageSummary,
   type ArchiveFilter,
-  type Catalog,
   type Gateway,
   type GlassMode,
   type Language,
@@ -57,6 +59,7 @@ import {
 
 type Page = "cockpit" | "history" | "manage" | "import" | "search" | "settings";
 type VaultViewMode = "project" | "timeline";
+type PreviewIdentity = Pick<Session, "id" | "title" | "path">;
 
 export interface VaultTarget {
   projectPath?: string;
@@ -65,6 +68,7 @@ export interface VaultTarget {
   sessionId?: string;
   sessionPath?: string;
   openTranscript?: boolean;
+  selectForRepair?: boolean;
 }
 
 function preference(key: string, fallback: string) {
@@ -184,7 +188,6 @@ export default function App({
   const [homeOpen, setHomeOpen] = useState(false);
 
   // Unified multi-harness catalog state
-  const [catalogs, setCatalogs] = useState<Partial<Record<Provider, Catalog>>>({});
   const [selectedProjectKey, setSelectedProjectKey] = useState("");
   const [query, setQuery] = useState("");
   const [projectQuery, setProjectQuery] = useState("");
@@ -198,14 +201,10 @@ export default function App({
     if (initialPage) return initialPage;
     return gateway === nativeGateway ? "cockpit" : "manage";
   });
-  const [catalogBusy, setBusy] = useState(false);
   const [operationBusy, setOperationBusy] = useState(false);
   const [updateBusy, setUpdateBusy] = useState(false);
-  const busy = catalogBusy || operationBusy || updateBusy;
   const [command, setCommand] = useState<Command | null>(null);
-  const [error, setError] = useState("");
-  const [refresh, setRefresh] = useState(0);
-  const [previewSession, setPreviewSession] = useState<Session | null>(null);
+  const [previewSession, setPreviewSession] = useState<PreviewIdentity | null>(null);
   const [previewProvider, setPreviewProvider] = useState<Provider>("codex");
   const [previewProjectId, setPreviewProjectId] = useState<string>("");
   const [previewHome, setPreviewHome] = useState<string>("");
@@ -216,7 +215,6 @@ export default function App({
   const [previewError, setPreviewError] = useState("");
   const [notice, setNotice] = useState("");
   const [homeError, setHomeError] = useState("");
-  const [storage, setStorage] = useState<StorageSummary | null>(null);
 
   // PrismDeck Telemetry, Search & Privacy states
   const [telemetry, setTelemetry] = useState<TelemetrySnapshot | null>(null);
@@ -266,8 +264,7 @@ export default function App({
     return () => clearTimeout(timer);
   }, [notice]);
 
-  const generation = useRef(0),
-    previewGeneration = useRef(0);
+  const previewGeneration = useRef(0);
   const previewDialog = useRef<HTMLDialogElement>(null),
     homeDialog = useRef<HTMLDialogElement>(null);
   const t = (zh: string, en: string) => (lang === "zh" ? zh : en);
@@ -360,17 +357,54 @@ export default function App({
   }, [api, privacyWrites]);
 
   const cockpitOpen = page === "cockpit";
+  const needsTelemetry = cockpitOpen || page === "settings";
   useEffect(
-    () =>
-      whileVisible(() => {
+    () => {
+      if (!needsTelemetry) return;
+      return whileVisible(() => {
         loadTelemetry();
         const timer = cockpitOpen
           ? setInterval(loadTelemetry, 30_000)
           : undefined;
         return () => clearInterval(timer);
-      }),
-    [cockpitOpen, loadTelemetry, refresh],
+      });
+    },
+    [cockpitOpen, needsTelemetry, loadTelemetry],
   );
+
+  const detailGeneration = useRef(0);
+  const closeDetail = useCallback(() => {
+    ++detailGeneration.current;
+    setDetail(null);
+    setDetailBusy(false);
+  }, []);
+  useEffect(() => {
+    closeDetail();
+    return () => { ++detailGeneration.current; };
+  }, [api, customHomes, closeDetail]);
+
+  // Inspector clicks and widget navigation compete for the same detail pane.
+  const inspectTelemetrySession = useCallback(async (target: {
+    provider: Provider;
+    sessionId: string;
+    sessionPath?: string;
+  }) => {
+    const token = ++detailGeneration.current;
+    setDetail(null);
+    setDetailBusy(true);
+    try {
+      const detail = await api.getSessionTelemetry?.(
+        target.provider,
+        target.sessionId,
+        target.sessionPath,
+      );
+      if (token === detailGeneration.current && detail) setDetail(detail);
+    } catch (e) {
+      if (token === detailGeneration.current) setNotice(String(e));
+    } finally {
+      if (token === detailGeneration.current) setDetailBusy(false);
+    }
+  }, [api]);
 
   // Window navigation is needed even when the main window is hidden.
   useEffect(() => {
@@ -382,22 +416,7 @@ export default function App({
       sessionPath?: string;
     }>("prism://focus-session", (payload) => {
       setPage("cockpit");
-      setDetailBusy(true);
-      void api
-        .getSessionTelemetry?.(
-          payload.provider,
-          payload.sessionId,
-          payload.sessionPath,
-        )
-        .then((d) => {
-          if (alive) setDetail(d);
-        })
-        .catch((e) => {
-          if (alive) setNotice(String(e));
-        })
-        .finally(() => {
-          if (alive) setDetailBusy(false);
-        });
+      void inspectTelemetrySession(payload);
     });
     const offLatest = onNativeEvent("prism://open-latest-session", () => {
       setPage("cockpit");
@@ -431,7 +450,7 @@ export default function App({
       offNavigate();
       offWidgets();
     };
-  }, [api, demo, loadTelemetry]);
+  }, [demo, loadTelemetry, inspectTelemetrySession]);
 
   // Keyboard shortcut Ctrl/Cmd + K -> Search
   useEffect(() => {
@@ -445,77 +464,60 @@ export default function App({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // Defer loading the unified catalog until Conversations, Import, Home dialog, or Operations needs it.
-  const [catalogRequested, setCatalogRequested] = useState(false);
-  const needsCatalog =
-    catalogRequested ||
-    page === "manage" ||
-    page === "import" ||
-    homeOpen ||
-    !!command ||
-    !!pendingTarget;
-  useEffect(() => {
-    if (needsCatalog) setCatalogRequested(true);
-  }, [needsCatalog]);
-
-  // Load ALL 6 Harnesses concurrently into the Unified Vault!
+  // Opening Import, Trash or a maintenance dialog does not require a vault scan.
+  const demand = page === "manage"
+    ? pendingTarget?.provider ?? (pendingTarget ? "all" : sourceFilter)
+    : null;
+  const { catalogs, failures, entries, vault, catalogBusy, progressive, readCatalog, refreshCatalogs, markDeletion } =
+    useVaultCatalogs(api, lang, customHomes, demand);
+  const busy = catalogBusy || operationBusy || updateBusy;
+  const unverified = (p: Provider) => Boolean(entries[p]?.unverified);
+  const checks = providers.filter((p) => unverified(p) && (demand === "all" || demand === p));
+  const failedChecks = checks.filter((p) => failures[p]);
+  const sourceSwitchBlocked = (next: "all" | Provider) =>
+    operationBusy || updateBusy || previewBusy ||
+    (next !== "all" && Boolean(entries[next]?.pending) && !unverified(next));
+  const error = sourceFilter !== "all"
+    ? failures[sourceFilter]
+    : !Object.keys(catalogs).length ? Object.values(failures)[0] : undefined;
+  const refreshView = () => refreshCatalogs(sourceFilter === "all" ? providers : [sourceFilter]);
   useEffect(() => {
     document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
-    if (!needsCatalog) return;
-    const token = ++generation.current;
-    ++previewGeneration.current;
-    setBusy(true);
-    setError("");
     setPreviewSession(null);
     setPreview(null);
     setPreviewBusy(false);
+    return () => { ++previewGeneration.current; };
+  }, [api, lang, customHomes]);
 
-    const targetProviders: readonly Provider[] = providers;
-    Promise.allSettled(
-      targetProviders.map((p) =>
-        api
-          .read<Catalog>({
-            action: "list",
-            provider: p,
-            home: customHomes[p] || "",
-            language: lang,
-          })
-          .then((cat) => [p, cat] as const),
-      ),
-    )
-      .then((results) => {
-        if (token !== generation.current) return;
-        const nextCatalogs: Partial<Record<Provider, Catalog>> = {};
-        const failures: string[] = [];
-        for (const r of results) {
-          if (r.status === "fulfilled") {
-            const [p, cat] = r.value;
-            nextCatalogs[p] = cat;
-          } else {
-            failures.push(String(r.reason));
-          }
-        }
-        if (Object.keys(nextCatalogs).length === 0 && failures.length > 0) {
-          setCatalogs({});
-          setError(failures[0]);
-        } else {
-          setCatalogs(nextCatalogs);
-        }
-      })
-      .finally(() => {
-        if (token === generation.current) setBusy(false);
-      });
+  const warnings = useMemo(() => {
+    const result = [...vault.warnings];
+    for (const p of providers) {
+      if (failures[p]) result.push(`[${providerNames[p]}] ${failures[p]}`);
+    }
+    return result;
+  }, [vault, failures]);
 
-    return () => {
-      ++generation.current;
-      ++previewGeneration.current;
+  // Never transfer a checkbox to a different physical session if a delete
+  // removed one of two rows with the same native ID. Hidden rows from other
+  // projects and providers remain in the index and keep their selections.
+  const previousRows = useRef(vault.lookup);
+  useEffect(() => {
+    const before = previousRows.current;
+    previousRows.current = vault.lookup;
+    if (before === vault.lookup) return;
+    const stale = (key: string) => {
+      const old = before.get(key);
+      const current = vault.lookup.get(key);
+      return old && (!current || old.session.path !== current.session.path ||
+        old.home !== current.home || old.provider !== current.provider || old.session.id !== current.session.id);
     };
-  }, [needsCatalog, customHomes, lang, api, refresh]);
-
-  const vault = useMemo(
-    () => buildUnifiedVault(catalogs, lang),
-    [catalogs, lang],
-  );
+    setSelected((old) => {
+      let next: Set<string> | undefined;
+      for (const key of old) if (stale(key)) (next ??= new Set(old)).delete(key);
+      return next ?? old;
+    });
+    setFocusedKey((key) => stale(key) ? "" : key);
+  }, [vault.lookup]);
 
   // Filter projects by active source pill & project search query
   const filteredProjects = useMemo(() => {
@@ -532,7 +534,7 @@ export default function App({
 
   // Keep a valid project selected in "project" view mode without clobbering user's choice when still valid
   useEffect(() => {
-    if (!vault.projects.length) return;
+    if (catalogBusy || !vault.projects.length) return;
     if (
       selectedProjectKey &&
       filteredProjects.some((p) => p.key === selectedProjectKey)
@@ -541,37 +543,37 @@ export default function App({
     if (filteredProjects.length > 0 && !projectQuery.trim()) {
       setSelectedProjectKey(filteredProjects[0].key);
     }
-  }, [vault.projects, filteredProjects, selectedProjectKey, projectQuery]);
+  }, [catalogBusy, vault.projects, filteredProjects, selectedProjectKey, projectQuery]);
 
   const activeProject = useMemo(
     () =>
-      vault.projects.find((p) => p.key === selectedProjectKey) ??
+      vault.projects.find((p) =>
+        p.key === selectedProjectKey &&
+        (sourceFilter === "all" || p.providers.includes(sourceFilter)),
+      ) ??
       filteredProjects[0] ??
       null,
-    [vault.projects, filteredProjects, selectedProjectKey],
+    [vault.projects, filteredProjects, selectedProjectKey, sourceFilter],
   );
 
   // Sessions in current scope: selected unified project (project mode) OR all sessions across 6 harnesses (timeline mode)
   const scopeSessions = useMemo(() => {
-    if (vaultView === "timeline") return vault.allSessions;
+    if (vaultView === "timeline") return vault.timeline(sourceFilter);
     return activeProject?.sessions ?? [];
-  }, [vaultView, vault.allSessions, activeProject]);
+  }, [vaultView, vault, sourceFilter, activeProject]);
 
-  const sourceScopedSessions = useMemo(
-    () =>
-      sourceFilter === "all"
-        ? scopeSessions
-        : scopeSessions.filter((s) => s.provider === sourceFilter),
-    [scopeSessions, sourceFilter],
-  );
-
-  const typed = useMemo(
-    () =>
-      sourceScopedSessions.filter(
-        (s) => s.session.subagent === (kind === "subagent"),
-      ),
-    [sourceScopedSessions, kind],
-  );
+  const counts = useMemo(() => {
+    const result = { main: 0, subagent: 0, all: 0, active: 0, archived: 0 };
+    for (const item of scopeSessions) {
+      if (sourceFilter !== "all" && item.provider !== sourceFilter) continue;
+      const type = item.session.subagent ? "subagent" : "main";
+      result[type]++;
+      if (type !== kind) continue;
+      result.all++;
+      result[item.session.archived ? "archived" : "active"]++;
+    }
+    return result;
+  }, [scopeSessions, sourceFilter, kind]);
 
   const visible = useMemo(
     () =>
@@ -586,21 +588,25 @@ export default function App({
   );
 
   const selection = useMemo(
-    () => summarizeSelection(selected, visible, vault.byKey),
-    [selected, visible, vault.byKey],
+    () => summarizeSelection(selected, visible, vault.lookup),
+    [selected, visible, vault.lookup],
   );
+  // A backup can include hidden selections from sources still refreshing.
+  const backupPending = selection.backupGroups.some(({ provider }) => entries[provider]?.pending || unverified(provider));
+  const archiveBlocked = selection.visibleArchiveGroups.some(({ provider }) => unverified(provider));
 
-  const allVisibleSelected =
-    visible.length > 0 && visible.every((s) => selected.has(s.key));
+  const allVisibleSelected = useMemo(
+    () => visible.length > 0 && visible.every((s) => selected.has(s.key)),
+    [visible, selected],
+  );
 
   // Primary writable source ref for current unified project (for storage size & "备份整个项目及文件")
   const activeWritableProjectRef = useMemo(() => {
     if (!activeProject) return null;
-    if (sourceFilter !== "all" && isWritableProvider(sourceFilter)) {
-      const exact = activeProject.sourceProjects.find(
+    if (sourceFilter !== "all") {
+      return activeProject.sourceProjects.find(
         (sp) => sp.provider === sourceFilter && sp.writable,
-      );
-      if (exact) return exact;
+      ) ?? null;
     }
     return (
       activeProject.sourceProjects.find(
@@ -611,41 +617,24 @@ export default function App({
     );
   }, [activeProject, sourceFilter]);
 
-  useEffect(() => {
-    setStorage(null);
-    if (vaultView !== "project" || !activeWritableProjectRef) return;
-    let current = true;
-    const timer = setTimeout(() => {
-      api
-        .read<StorageSummary>({
-          action: "storage",
-          provider: activeWritableProjectRef.provider,
-          home: activeWritableProjectRef.home,
-          projectId: activeWritableProjectRef.projectId,
-          language: lang,
-        })
-        .then((summary) => {
-          if (current) setStorage(summary);
-        })
-        .catch((e) => {
-          if (current)
-            setStorage({
-              bytes: 0,
-              files: 0,
-              directories: 0,
-              skipped: 0,
-              error: String(e),
-            });
-        });
-    }, 150);
-    return () => {
-      current = false;
-      clearTimeout(timer);
-    };
-  }, [vaultView, activeWritableProjectRef, api, lang]);
+  const storageScope = useMemo(
+    () => ({ api, lang }),
+    [api, lang],
+  );
+  const storage = useProjectStorage(
+    storageScope,
+    page === "manage" && vaultView === "project" && !error &&
+      !pendingTarget && !previewSession && activeWritableProjectRef && !unverified(activeWritableProjectRef.provider)
+      ? activeWritableProjectRef
+      : null,
+    activeWritableProjectRef ? entries[activeWritableProjectRef.provider]?.revision : undefined,
+    busy,
+  );
 
   useEffect(() => {
-    if (previewSession) previewDialog.current?.showModal();
+    if (previewSession) {
+      if (!previewDialog.current?.open) previewDialog.current?.showModal();
+    }
     else previewDialog.current?.close();
   }, [previewSession]);
 
@@ -673,73 +662,80 @@ export default function App({
 
   const loadPreview = useCallback(
     async (
-      session: Session,
-      offset = 0,
-      override?: {
+      session: PreviewIdentity,
+      source: {
         provider: Provider;
-        projectId: string;
-        telemetry?: SessionTelemetrySummary | null;
+        projectId?: string;
+        telemetry?: SessionTelemetrySummary;
         home?: string;
       },
     ) => {
       const token = ++previewGeneration.current;
-      const targetProvider = override?.provider ?? opsProvider;
-      const targetProjectId = override?.projectId ?? "default";
-      const targetHome =
-        override !== undefined
-          ? (override.home ?? "")
-          : catalogs[targetProvider]?.home || customHomes[targetProvider] || "";
-      setPreviewProvider(targetProvider);
-      setPreviewProjectId(targetProjectId);
-      setPreviewHome(targetHome);
+      const { provider } = source;
+      let { projectId, home } = source;
+      setPreviewProvider(provider);
       setPreviewSession(session);
-      setPreviewTelemetry(override?.telemetry ?? null);
+      setPreviewTelemetry(source.telemetry ?? null);
       setPreviewBusy(true);
       setPreviewError("");
-      if (!offset) setPreview(null);
+      setPreview(null);
       try {
+        // Search and cockpit rows have paths, not native project IDs. Reuse
+        // the loaded catalog or request just this source, retaining the page.
+        if (!projectId) {
+          const match = resolveTranscript(catalogs[provider], provider, session) ??
+            resolveTranscript(await readCatalog(provider), provider, session);
+          if (token !== previewGeneration.current) return;
+          if (!match) {
+            throw new Error(lang === "zh"
+              ? "无法唯一定位该对话，请刷新对话列表或重建搜索索引。"
+              : "Conversation missing or ambiguous. Refresh the list or rebuild the search index.");
+          }
+          ({ projectId, home, session } = match);
+          setPreviewSession(session);
+        }
+        setPreviewProjectId(projectId);
+        setPreviewHome(home ?? "");
         const result = await api.read<Preview>({
           action: "preview",
-          provider: targetProvider,
-          home: targetHome,
-          projectId: targetProjectId || "default",
+          provider,
+          home,
+          projectId,
           id: session.id,
           sessionPath: session.path,
-          offset,
+          offset: 0,
           language: lang,
         });
-        if (token === previewGeneration.current)
-          setPreview((old) => ({
-            ...result,
-            messages:
-              offset && old
-                ? [...old.messages, ...result.messages]
-                : result.messages,
-          }));
+        if (token === previewGeneration.current) setPreview(result);
       } catch (e) {
         if (token === previewGeneration.current) setPreviewError(String(e));
       } finally {
         if (token === previewGeneration.current) setPreviewBusy(false);
       }
     },
-    [api, catalogs, customHomes, lang, opsProvider],
+    [api, catalogs, readCatalog, lang],
   );
 
   // Resolve exact direct-navigation targets from Cockpit (Project Bar / Active Session / Session Row)
   useEffect(() => {
-    if (!pendingTarget || catalogBusy) return;
-    if (!vault.projects.length && !vault.allSessions.length) return;
+    if (!pendingTarget || page !== "manage" || catalogBusy) return;
 
     const target = pendingTarget;
     setPendingTarget(null);
 
     let matchedSession: UnifiedSession | undefined;
     if (target.sessionId) {
-      matchedSession = vault.allSessions.find(
+      const matches = vault.timeline(target.provider ?? "all").filter(
         (s) =>
           s.session.id === target.sessionId &&
-          (!target.provider || s.provider === target.provider),
+          (!target.provider || s.provider === target.provider) &&
+          (!target.sessionPath || matchesSessionPath(s.provider, s.home, s.session, target.sessionPath)),
       );
+      if (matches.length !== 1) {
+        setNotice(t("无法唯一定位该对话，请刷新对话列表。", "Conversation missing or ambiguous. Refresh the list."));
+        return;
+      }
+      matchedSession = matches[0];
     }
 
     let matchedProjectKey = "";
@@ -750,12 +746,12 @@ export default function App({
       const exact = vault.projects.find((p) => p.key === norm);
       if (exact) matchedProjectKey = exact.key;
     }
-    if (!matchedProjectKey && target.projectTitle) {
+    if (!matchedProjectKey && !target.projectPath && target.projectTitle) {
       const lower = target.projectTitle.trim().toLocaleLowerCase();
-      const byTitle = vault.projects.find(
+      const byTitle = vault.projects.filter(
         (p) => p.title.toLocaleLowerCase() === lower,
       );
-      if (byTitle) matchedProjectKey = byTitle.key;
+      if (byTitle.length === 1) matchedProjectKey = byTitle[0].key;
     }
     if (!matchedProjectKey && target.projectPath === "") {
       const unlinked = vault.projects.find(
@@ -770,8 +766,8 @@ export default function App({
       sourceFilter !== "all" &&
       sourceFilter !== matchedSession.provider
     ) {
-      setSourceFilter("all");
-      remember("prism.vaultSource", "all");
+      setSourceFilter(matchedSession.provider);
+      remember("prism.vaultSource", matchedSession.provider);
     } else if (
       matchedProjectKey &&
       sourceFilter !== "all" &&
@@ -792,17 +788,18 @@ export default function App({
     if (matchedSession) {
       setKind(matchedSession.session.subagent ? "subagent" : "main");
       setArchive("all");
-      setQuery("");
+      setQuery(target.selectForRepair ? matchedSession.session.id : "");
+      if (target.selectForRepair) setSelected(new Set([matchedSession.key]));
       setFocusedKey(matchedSession.key);
       if (target.openTranscript) {
-        void loadPreview(matchedSession.session, 0, {
+        void loadPreview(matchedSession.session, {
           provider: matchedSession.provider,
           projectId: matchedSession.originalProjectId,
           home: matchedSession.home,
         });
       }
     }
-  }, [pendingTarget, catalogBusy, vault, sourceFilter, loadPreview]);
+  }, [pendingTarget, page, catalogBusy, vault, sourceFilter, loadPreview]);
 
   function openVaultTarget(target: VaultTarget) {
     setPage("manage");
@@ -810,7 +807,7 @@ export default function App({
   }
 
   function changeSourceFilter(next: "all" | Provider) {
-    if (busy || previewBusy) return;
+    if (sourceSwitchBlocked(next)) return;
     setSourceFilter(next);
     remember("prism.vaultSource", next);
     if (next !== "all" && isWritableProvider(next)) {
@@ -832,59 +829,18 @@ export default function App({
     });
   }
 
-  async function inspectTelemetrySession(s: SessionTelemetrySummary) {
-    setDetailBusy(true);
-    try {
-      const d = await api.getSessionTelemetry?.(
-        s.provider,
-        s.sessionId,
-        s.sessionPath,
-      );
-      if (d) setDetail(d);
-    } catch (e) {
-      setNotice(String(e));
-    } finally {
-      setDetailBusy(false);
-    }
-  }
-
   function openTranscriptFromTelemetry(s: SessionTelemetrySummary) {
-    const synthSession: Session = {
-      id: s.sessionId,
-      title: s.title,
-      path: s.sessionPath,
-      archived: false,
-      subagent: false,
-      updated: s.updatedAt,
-      bytes: 0,
-      source: providerNames[s.provider],
-      compressed: false,
-    };
-    void loadPreview(synthSession, 0, {
-      provider: s.provider,
-      projectId: s.projectPath || s.projectTitle || "default",
-      telemetry: s,
-      home: catalogs[s.provider]?.home || "",
-    });
+    void loadPreview(
+      { id: s.sessionId, title: s.title, path: s.sessionPath },
+      { provider: s.provider, telemetry: s },
+    );
   }
 
   function openTranscriptFromSearch(hit: SearchHit) {
-    const synthSession: Session = {
-      id: hit.sessionId,
-      title: hit.title,
-      path: hit.sessionPath,
-      archived: false,
-      subagent: false,
-      updated: "",
-      bytes: 0,
-      source: providerNames[hit.provider],
-      compressed: false,
-    };
-    void loadPreview(synthSession, 0, {
-      provider: hit.provider,
-      projectId: hit.projectPath || hit.projectTitle || "default",
-      home: catalogs[hit.provider]?.home || "",
-    });
+    void loadPreview(
+      { id: hit.sessionId, title: hit.title, path: hit.sessionPath },
+      { provider: hit.provider },
+    );
   }
 
   async function updatePrivacy(next: PrivacyAndSearchSettings) {
@@ -939,10 +895,12 @@ export default function App({
     : t(pageTitleMap[page][0], pageTitleMap[page][1]);
 
   const activeOpsCatalog = catalogs[opsProvider] ?? null;
+  const toolsProvider =
+    page !== "import" && sourceFilter !== "all" ? sourceFilter : opsProvider;
   const activeOpsHome =
     activeOpsCatalog?.home || customHomes[opsProvider] || "";
 
-  const totalVaultSessions = vault.allSessions.length;
+  const totalVaultSessions = providers.reduce((sum, p) => sum + vault.countsByProvider[p], 0);
 
   return (
     <LiveProvider api={api}>
@@ -994,7 +952,7 @@ export default function App({
               isTauri() &&
               !privacy.offlineMode
             }
-            busy={catalogBusy || operationBusy}
+            busy={catalogBusy || operationBusy || providers.some((p) => entries[p]?.pending)}
             onBusy={setUpdateBusy}
           />
 
@@ -1031,8 +989,7 @@ export default function App({
               variant="text"
               disabled={busy || demo}
               onClick={() => {
-                const targetProv =
-                  sourceFilter !== "all" ? sourceFilter : opsProvider;
+                const targetProv = toolsProvider;
                 setHomeTargetProvider(targetProv);
                 setHomeDraft(
                   customHomes[targetProv] || catalogs[targetProv]?.home || "",
@@ -1044,8 +1001,7 @@ export default function App({
               {t("数据目录", "Data folder")}
             </Button>
             {(() => {
-              const maintProv =
-                sourceFilter !== "all" ? sourceFilter : opsProvider;
+              const maintProv = toolsProvider;
               const canRepair =
                 maintProv === "codex" || maintProv === "antigravity";
               const canRecover =
@@ -1326,7 +1282,7 @@ export default function App({
                 className="rail-item rail-trash-btn"
                 disabled={busy || demo}
                 onClick={() =>
-                  setCommand({ action: "trash", ids: [], provider: opsProvider })
+                  setCommand({ action: "trash", ids: [], provider: toolsProvider })
                 }
               >
                 <Icon name="archive" />
@@ -1346,6 +1302,7 @@ export default function App({
               page={page}
               catalog={activeOpsCatalog}
               catalogs={catalogs}
+              customHomes={customHomes}
               onProviderChange={(p) => {
                 setOpsProvider(p);
                 remember("preview.provider", p);
@@ -1353,32 +1310,12 @@ export default function App({
               command={command}
               clearCommand={() => setCommand(null)}
               onBusy={setOperationBusy}
-              onRefresh={() => setRefresh((v) => v + 1)}
-              onFocusSession={(id, targetProv) => {
-                const match = vault.allSessions.find(
-                  (item) =>
-                    item.session.id === id &&
-                    (!targetProv || item.provider === targetProv),
-                );
-                if (!match) {
-                  setNotice(
-                    t(
-                      "未在目录中找到子代理，请刷新后按编号搜索。",
-                      "Subagent not found in the catalog. Refresh and search by ID.",
-                    ),
-                  );
-                  return;
-                }
-                setPage("manage");
-                setVaultView("project");
-                setSourceFilter("all");
-                setProjectQuery("");
-                setSelectedProjectKey(match.unifiedProjectKey);
-                setKind(match.session.subagent ? "subagent" : "main");
-                setArchive("all");
-                setQuery(id);
-                setSelected(new Set([match.key]));
-                setFocusedKey(match.key);
+              onRefresh={refreshCatalogs}
+              onDeleteSettled={markDeletion}
+              unverified={unverified}
+              onFocusSession={(id, provider) => {
+                if (provider) setSourceFilter(provider);
+                openVaultTarget({ provider, sessionId: id, selectForRepair: true });
               }}
             />
 
@@ -1393,7 +1330,7 @@ export default function App({
                 detailLoading={detailBusy}
                 onRefresh={() => loadTelemetry(true)}
                 onSelectSession={(s) => void inspectTelemetrySession(s)}
-                onCloseDetail={() => setDetail(null)}
+                onCloseDetail={closeDetail}
                 onOpenTranscript={openTranscriptFromTelemetry}
                 onNavigateToVault={openVaultTarget}
                 onToggleHud={() => void api.toggleHud?.()}
@@ -1457,16 +1394,16 @@ export default function App({
                       type="button"
                       className={`pill ${sourceFilter === "all" ? "active" : ""}`}
                       aria-pressed={sourceFilter === "all"}
-                      disabled={busy || previewBusy}
+                      disabled={sourceSwitchBlocked("all")}
                       onClick={() => changeSourceFilter("all")}
                     >
                       <span>{t("全部来源", "All")}</span>
                       <em className="pill-count num" aria-hidden="true">
-                        {totalVaultSessions}
+                        {providers.every((p) => catalogs[p]) ? totalVaultSessions : "—"}
                       </em>
                     </button>
                     {providers.map((p) => {
-                      const cnt = vault.countsByProvider[p];
+                      const cnt = catalogs[p] ? vault.countsByProvider[p] : "—";
                       return (
                         <button
                           key={p}
@@ -1474,7 +1411,7 @@ export default function App({
                           className={`pill ${sourceFilter === p ? "active" : ""} ${cnt === 0 ? "pill-empty" : ""}`}
                           aria-pressed={sourceFilter === p}
                           aria-label={providerNames[p]}
-                          disabled={busy || previewBusy}
+                          disabled={sourceSwitchBlocked(p)}
                           onClick={() => changeSourceFilter(p)}
                         >
                           <i
@@ -1526,20 +1463,13 @@ export default function App({
                           onChange={(e) => setProjectQuery(e.target.value)}
                         />
                       </label>
-                      <div className="project-list">
-                        {filteredProjects.map((p) => {
-                          const pSessions =
-                            sourceFilter === "all"
-                              ? p.sessions
-                              : p.sessions.filter(
-                                  (s) => s.provider === sourceFilter,
-                                );
-                          const mainCnt = pSessions.filter(
-                            (s) => !s.session.subagent,
-                          ).length;
-                          const subCnt = pSessions.filter(
-                            (s) => s.session.subagent,
-                          ).length;
+                      <VaultList
+                        className="project-list"
+                        items={filteredProjects}
+                        focusKey={activeProject?.key}
+                        renderRow={(p) => {
+                          const mainCnt = p.counts[sourceFilter]?.main ?? 0;
+                          const subCnt = p.counts[sourceFilter]?.subagent ?? 0;
                           const isSelected = activeProject?.key === p.key;
                           return (
                             <Button
@@ -1584,7 +1514,8 @@ export default function App({
                               </span>
                             </Button>
                           );
-                        })}
+                        }}
+                      >
                         {!catalogBusy && !filteredProjects.length && (
                           <p className="sidebar-empty">
                             {projectQuery
@@ -1592,7 +1523,7 @@ export default function App({
                               : t("暂无项目", "No projects yet")}
                           </p>
                         )}
-                      </div>
+                      </VaultList>
                     </Card>
                   )}
 
@@ -1622,9 +1553,11 @@ export default function App({
                         <Button
                           variant="text"
                           aria-label={t("刷新", "Refresh")}
-                          title={t("刷新", "Refresh")}
+                          title={sourceFilter === "all"
+                            ? t("刷新全部来源", "Refresh all sources")
+                            : t(`仅刷新 ${providerNames[sourceFilter]}`, `Refresh only ${providerNames[sourceFilter]}`)}
                           disabled={busy}
-                          onClick={() => setRefresh((v) => v + 1)}
+                          onClick={refreshView}
                         >
                           <Icon name="refresh" />
                         </Button>
@@ -1654,19 +1587,12 @@ export default function App({
                             )}
                       </p>
                       <small className="num">
-                        {
-                          sourceScopedSessions.filter((s) => !s.session.subagent)
-                            .length
-                        }{" "}
-                        {t("个主对话", "main conversations")} ·{" "}
-                        {
-                          sourceScopedSessions.filter((s) => s.session.subagent)
-                            .length
-                        }{" "}
+                        {counts.main} {t("个主对话", "main conversations")} ·{" "}
+                        {counts.subagent}{" "}
                         {t("个子代理对话", "subagent conversations")}
                       </small>
                     </div>
-                    {vaultView === "project" && activeWritableProjectRef && (
+                    {vaultView === "project" && activeWritableProjectRef && !unverified(activeWritableProjectRef.provider) && (
                       <small className="storage-summary">
                         {storage
                           ? storage.error ||
@@ -1702,16 +1628,12 @@ export default function App({
                               {k === "main"
                                 ? t("主对话", "Main")
                                 : t("子代理", "Subagents")}{" "}
-                              {
-                                sourceScopedSessions.filter(
-                                  (s) => s.session.subagent === (k === "subagent"),
-                                ).length
-                              }
+                              {counts[k]}
                             </Button>
                           ))}
                         </div>
                         <Button
-                          disabled={!visible.length}
+                          disabled={busy || !visible.length}
                           onClick={() =>
                             setSelected((old) => {
                               const next = new Set(old);
@@ -1732,7 +1654,8 @@ export default function App({
                           disabled={
                             busy ||
                             demo ||
-                            selection.visibleDeleteGroups.length === 0
+                            selection.visibleDeleteGroups.length === 0 ||
+                            selection.visibleDeleteGroups.some(({ provider }) => unverified(provider))
                           }
                           onClick={() =>
                             setCommand({
@@ -1763,15 +1686,7 @@ export default function App({
                                 : a === "active"
                                   ? t("未归档", "Active")
                                   : t("已归档", "Archived")}{" "}
-                              (
-                              {
-                                typed.filter(
-                                  (s) =>
-                                    a === "all" ||
-                                    s.session.archived === (a === "archived"),
-                                ).length
-                              }
-                              )
+                              ({counts[a]})
                             </Button>
                           ),
                         )}
@@ -1779,7 +1694,7 @@ export default function App({
                         {selection.visibleArchiveGroups.length > 0 && (
                           <>
                             <Button
-                              disabled={busy || demo}
+                              disabled={busy || demo || archiveBlocked}
                               onClick={() =>
                                 setCommand({
                                   action: "archive",
@@ -1795,7 +1710,7 @@ export default function App({
                               {t("归档所选", "Archive")}
                             </Button>
                             <Button
-                              disabled={busy || demo}
+                              disabled={busy || demo || archiveBlocked}
                               onClick={() =>
                                 setCommand({
                                   action: "unarchive",
@@ -1815,30 +1730,13 @@ export default function App({
                       </div>
                     </div>
 
-                    <div className="session-list">
-                      {busy ? (
-                        <p className="empty" role="status">
-                          {t(
-                            "正在并行读取 6 大 Harness 本地对话…",
-                            "Loading local conversations across harnesses…",
-                          )}
-                        </p>
-                      ) : error ? (
-                        <div className="empty error" role="alert">
-                          <strong>
-                            {t("读取失败", "Could not read conversations")}
-                          </strong>
-                          <p>{error}</p>
-                          <Button onClick={() => setRefresh((v) => v + 1)}>
-                            {t("重试", "Retry")}
-                          </Button>
-                        </div>
-                      ) : !visible.length ? (
-                        <p className="empty">
-                          {t("没有符合条件的对话", "No matching conversations")}
-                        </p>
-                      ) : (
-                        visible.map((item) => {
+                    <VaultList
+                      key={JSON.stringify([vaultView, vaultView === "project" && activeProject?.key, sourceFilter, kind, archive, query])}
+                      className="session-list"
+                      items={visible}
+                      focusKey={focusedKey}
+                      busy={operationBusy || updateBusy || (catalogBusy && !progressive)}
+                      renderRow={(item) => {
                           const s = item.session;
                           const isChecked = selected.has(item.key);
                           return (
@@ -1849,6 +1747,7 @@ export default function App({
                               <Input
                                 type="checkbox"
                                 aria-label={`${t("选择", "Select")} ${s.title}`}
+                                disabled={busy}
                                 checked={isChecked}
                                 onChange={() => toggleSelectionKey(item.key)}
                               />
@@ -1873,7 +1772,7 @@ export default function App({
                                     variant="text"
                                     className="session-title"
                                     onClick={() =>
-                                      void loadPreview(s, 0, {
+                                      void loadPreview(s, {
                                         provider: item.provider,
                                         projectId: item.originalProjectId,
                                         home: item.home,
@@ -1904,7 +1803,7 @@ export default function App({
                               <Button
                                 className="text-button row-preview"
                                 onClick={() =>
-                                  void loadPreview(s, 0, {
+                                  void loadPreview(s, {
                                     provider: item.provider,
                                     projectId: item.originalProjectId,
                                     home: item.home,
@@ -1933,7 +1832,7 @@ export default function App({
                                   <Button
                                     variant="text"
                                     className="danger"
-                                    disabled={busy || demo}
+                                    disabled={busy || demo || unverified(item.provider)}
                                     onClick={() =>
                                       setCommand({
                                         action: "delete",
@@ -1949,9 +1848,30 @@ export default function App({
                               </Menu>
                             </article>
                           );
-                        })
+                      }}
+                    >
+                      {busy ? (
+                        <p className="empty" role="status">
+                          {sourceFilter === "all"
+                            ? t("正在读取本地对话…", "Loading local conversations…")
+                            : t(`正在读取 ${providerNames[sourceFilter]} 对话…`, `Loading ${providerNames[sourceFilter]} conversations…`)}
+                        </p>
+                      ) : error ? (
+                        <div className="empty error" role="alert">
+                          <strong>
+                            {t("读取失败", "Could not read conversations")}
+                          </strong>
+                          <p>{error}</p>
+                          <Button onClick={refreshView}>
+                            {t("重试", "Retry")}
+                          </Button>
+                        </div>
+                      ) : (
+                        <p className="empty">
+                          {t("没有符合条件的对话", "No matching conversations")}
+                        </p>
                       )}
-                    </div>
+                    </VaultList>
 
                     {/* Smart Multi-Source Action Footer: Clear Distinction Between Selected Dialogs vs Whole Project + Files */}
                     <div className="selection-footer">
@@ -1997,7 +1917,7 @@ export default function App({
                         {t("清空全部选择", "Clear all selections")}
                       </Button>
                       <Button
-                        disabled={busy || !activeWritableProjectRef}
+                        disabled={busy || !activeWritableProjectRef || unverified(activeWritableProjectRef.provider)}
                         onClick={() => {
                           if (!activeWritableProjectRef) return;
                           setCommand({
@@ -2017,7 +1937,7 @@ export default function App({
                       </Button>
                       <Button
                         className="primary"
-                        disabled={busy || selection.backupGroups.length === 0}
+                        disabled={busy || backupPending || selection.backupGroups.length === 0}
                         onClick={() =>
                           setCommand({
                             action: "backup",
@@ -2051,11 +1971,18 @@ export default function App({
 
         <footer
           className="status glass-chrome"
-          title={vault.warnings.join("\n")}
+          title={warnings.join("\n")}
         >
           <span className="status-dot">●</span>
           {notice && <span role="status">{notice}</span>}
-          {busy
+          {failedChecks.length > 0 ? (
+            <Button variant="text" className="error" disabled={busy} onClick={() => refreshCatalogs(failedChecks)}>
+              {failedChecks.map((p) => providerNames[p]).join(" / ")}
+              {t(" 删除后复查失败，点击重试", " post-delete check failed. Retry")}
+            </Button>
+          ) : checks.length > 0 ? (
+            <span role="status">{t("正在后台复查删除结果…", "Verifying deletion in the background…")}</span>
+          ) : busy
             ? t("正在加载…", "Loading…")
             : vault.projects.length > 0 &&
               t(
@@ -2075,13 +2002,13 @@ export default function App({
           {privacy.offlineMode && (
             <span className="chip chip-amber">{t("离线模式", "Offline")}</span>
           )}
-          {vault.warnings.length ? (
+          {warnings.length ? (
             <details>
               <summary>
-                {t("读取提示", "Read diagnostics")} ({vault.warnings.length})
+                {t("读取提示", "Read diagnostics")} ({warnings.length})
               </summary>
               <div>
-                {vault.warnings.map((w, i) => (
+                {warnings.map((w, i) => (
                   <p key={i}>{w}</p>
                 ))}
               </div>
@@ -2129,10 +2056,11 @@ export default function App({
                   action: "preview",
                   provider: previewProvider,
                   home: previewHome,
-                  projectId: previewProjectId || "default",
+                  projectId: previewProjectId,
                   id: previewSession.id,
                   sessionPath: previewSession.path,
                   offset,
+                  ...(offset > 0 ? { omitNavigation: true } : {}),
                   language: lang,
                 })
               }
@@ -2162,12 +2090,10 @@ export default function App({
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              setCustomHomes((old) => ({
-                ...old,
-                [homeTargetProvider]: homeDraft.trim(),
-              }));
+              const nextHomes = { ...customHomes, [homeTargetProvider]: homeDraft.trim() };
+              setCustomHomes(nextHomes);
               setHomeOpen(false);
-              setRefresh((v) => v + 1);
+              refreshCatalogs([homeTargetProvider], nextHomes);
             }}
           >
             <h2>

@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { memo, useState, type ReactNode } from "react";
 
 interface Block {
   kind: "code" | "heading" | "list" | "paragraph";
@@ -127,7 +127,7 @@ function CodeBlock({ lang, code }: { lang?: string; code: string }) {
   );
 }
 
-export function MarkdownText({ text }: { text: string }) {
+export const MarkdownText = memo(function MarkdownText({ text }: { text: string }) {
   // Fast plain-text path for huge messages to preserve virtual scrolling frame budget
   if (text.length > 24_000) {
     return <pre className="md-plain">{text}</pre>;
@@ -166,4 +166,4 @@ export function MarkdownText({ text }: { text: string }) {
       })}
     </div>
   );
-}
+});

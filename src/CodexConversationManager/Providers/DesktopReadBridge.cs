@@ -19,6 +19,7 @@ internal static class DesktopReadBridge
         public string projectId { get; set; }
         public string language { get; set; }
         public int? offset { get; set; }
+        public bool omitNavigation { get; set; }
         public string[] ids { get; set; }
         public string[] projectIds { get; set; }
         public string output { get; set; }
@@ -92,11 +93,12 @@ internal static class DesktopReadBridge
             List<ProjectGroup> projects; var warnings = new List<string>();
             if (BackendContext.IsDsh) {
                 DshService.Home = home;
-                var scan = DshService.Call<DshScan>(new { action = "scan", home });
+                var scan = DshService.Call<DshScan>(new { action = "scan", home, includeTrash = false,
+                    targetId = request.action == "preview" ? request.id : null });
                 projects = DshService.ToProjects(scan); warnings.AddRange(scan.errors ?? new List<string>());
             } else {
                 Environment.SetEnvironmentVariable("CODEX_HOME", home); // child process only
-                var catalog = CodexCatalog.Build(NativeSessionCatalog.Scan(home), home);
+                var catalog = CodexCatalog.ScanDesktop(home, desktopList: request.action == "list");
                 projects = catalog.Projects;
                 if (!string.IsNullOrEmpty(catalog.Diagnostic)) warnings.Add(catalog.Diagnostic);
             }

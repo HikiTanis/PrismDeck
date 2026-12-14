@@ -2654,29 +2654,30 @@ internal sealed partial class MainWindowController
 		{
 			await Task.Run(delegate
 			{
-				foreach (SessionDeletionPlan plan in deletionPlans)
+				try
 				{
-					SessionInfo session = plan.Root;
-					try
+					using var batch = BackendContext.IsDsh ? null :
+						CodexAppServerThreadDeletion.OpenBatch(CodexCatalog.ResolveCodexHome(), deletionPlans.Select(p => p.Root.ThreadId));
+					foreach (SessionDeletionPlan plan in deletionPlans)
 					{
-						DeletedSessionResult deletionResult;
-						if (options.ConversationMode == ConversationDeleteMode.MoveToTrash)
+						SessionInfo session = plan.Root;
+						try
 						{
-							deletionResult = ProviderStorage.MoveToTrash(session, projectPath, plan.AffectedSessions);
+							var deletionResult = options.ConversationMode == ConversationDeleteMode.MoveToTrash
+								? ProviderStorage.MoveToTrash(session, projectPath, plan.AffectedSessions, batch: batch)
+								: ProviderStorage.DeletePermanently(session, plan.AffectedSessions, batch: batch);
+							deletionResults.Add(deletionResult);
+							completed += plan.AffectedSessions.Count(item => selectedIds.Contains(item.ThreadId));
+							affectedCompleted += plan.AffectedSessions.Count;
 						}
-						else
+						catch (Exception ex)
 						{
-							deletionResult = ProviderStorage.DeletePermanently(session, plan.AffectedSessions);
+							errors.Add(session.ShortId + " · " + ex.Message);
+							if (batch != null) break;
 						}
-						deletionResults.Add(deletionResult);
-						completed += plan.AffectedSessions.Count((SessionInfo item) => selectedIds.Contains(item.ThreadId));
-						affectedCompleted += plan.AffectedSessions.Count;
-					}
-					catch (Exception ex)
-					{
-						errors.Add(session.ShortId + " · " + ex.Message);
 					}
 				}
+				catch (Exception ex) { errors.Add(ex.Message); }
 				if (options.ProjectMode == ProjectDeleteMode.None)
 				{
 					return;

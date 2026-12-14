@@ -99,6 +99,18 @@ internal static class StorageSafetySelfTest
             Assert(ConversationStorage.PreviewDeletionFiles(fork, new[] { fork }).SequenceEqual(new[] { fork.SessionPath }),
                 "deleting a fork included its base");
 
+            home = Setup("replacement-after-ack"); session = Session(home, id);
+            WinSqliteMaintenance.AddDesktopCatalogTestThread(home, id, "retain replacement", root);
+            CodexAppServerThreadDeletion.TestOverride = (_, __) => {
+                File.AppendAllText(session.SessionPath, " ");
+                return new OfficialThreadDeletionResult { Succeeded = true };
+            };
+            Refuses(() => ConversationStorage.DeletePermanently(session), "replacement during legacy delete");
+            Assert(File.Exists(session.SessionPath) &&
+                WinSqliteReader.ReadThreads(Path.Combine(home, "state_5.sqlite")).Any(t => t.Id == id) &&
+                WinSqliteMaintenance.CountDesktopCatalogThreads(home, new[] { id }) == 1,
+                "replacement lost its file or sidebar indexes");
+
             home = Setup("lost-response"); session = Session(home, id); string original = File.ReadAllText(session.SessionPath);
             CodexAppServerThreadDeletion.TestOverride = (_, __) => { File.Delete(session.SessionPath); throw new TimeoutException("deleted but response lost"); };
             try { ConversationStorage.MoveToTrash(session); throw new Exception("timeout expected"); } catch (InvalidOperationException e) { Assert(e.InnerException is TimeoutException, "preserved cause"); }
@@ -183,7 +195,30 @@ internal static class StorageSafetySelfTest
             Assert(ConversationStorage.PreviewDeletionFiles(session, new[] {session, child}).Count == 6, "preview omitted paginated files");
             calls = 0;
             CodexAppServerThreadDeletion.TestOverride = (_, __) => { calls++; return new OfficialThreadDeletionResult { Succeeded = true }; };
-            var groupDeleted = ConversationStorage.MoveToTrash(session, root, new[] {session, child});
+            var reviewed = new ConversationStorage.DeletionHeaders();
+            NativeSessionCatalog.Scan(home, metadataOnly: true, deletionHeaders: reviewed);
+            var related = new List<SessionInfo> {session, child};
+            var groups = new Dictionary<SessionInfo, List<SessionInfo>> { [session] = related };
+            var files = ConversationStorage.PreviewBatchDeletionFiles(new[] {session}, groups, reviewed);
+            foreach (var file in files) reviewed.ReviewContent(file, pagedPaths[file]);
+            string additional = Path.Combine(Path.GetDirectoryName(activePath), "extra-" + id + ".jsonl");
+            File.Copy(activePath, additional);
+            Refuses(() => ConversationStorage.DeletePermanently(session, related, reviewed), "new paginated file after review");
+            File.Delete(additional);
+            var originalText = File.ReadAllText(child.SessionPath);
+            var originalTime = File.GetLastWriteTimeUtc(child.SessionPath);
+            void RewriteChild(string text)
+            {
+                File.WriteAllText(child.SessionPath, text, new UTF8Encoding(false));
+                File.SetLastWriteTimeUtc(child.SessionPath, originalTime);
+            }
+            RewriteChild(originalText.Replace("preserve this history", "different raw content"));
+            Refuses(() => ConversationStorage.DeletePermanently(session, related, reviewed), "body changed during batch");
+            RewriteChild(originalText.Replace(id, childId));
+            Assert(reviewed.Read(child.SessionPath).ParentThreadId == childId, "same-size metadata rewrite reused old parent");
+            RewriteChild(originalText);
+            Assert(calls == 0, "changed batch reached native thread deletion");
+            var groupDeleted = ConversationStorage.MoveToTrash(session, root, related, reviewed);
             Assert(calls == 1 && groupDeleted.AffectedConversationCount == 2 && groupDeleted.BackupPaths.Count == 6, "pagination changed conversation count or deletion calls");
             Assert(pagedPaths.Keys.All(p => !File.Exists(p)), "deletion left an old fragment");
             var groupTrash = ConversationStorage.ReadTrash();

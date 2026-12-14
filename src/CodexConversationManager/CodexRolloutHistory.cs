@@ -191,7 +191,7 @@ internal sealed class CodexRolloutHistory
         return (valueOffset, valueLength);
     }
 
-    internal IEnumerable<Record> ReadLines()
+    internal IEnumerable<Record> ReadLines(bool displayOnly = false)
     {
         long prefixBytes = 0;
         foreach (var segment in segments)
@@ -201,7 +201,10 @@ internal sealed class CodexRolloutHistory
             long next = segment.Start, offset = 0;
             if (segment.End != next || segment.EndBytes != 0)
             {
-                foreach (var line in ConversationReader.ReadUtf8Lines(input, strictUtf8: IsContinuation))
+                // All records in a continuation count toward the checked ordinal
+                // and byte boundaries, including invisible tool and system events.
+                foreach (var line in ConversationReader.ReadUtf8Lines(input, strictUtf8: IsContinuation,
+                    displayOnly: displayOnly && !IsContinuation))
                 {
                     if (IsContinuation && line.EndOffset > RolloutStorage.MaximumDecodedBytes - prefixBytes)
                         throw Invalid("Combined history exceeds the decoded size limit", segment.Path);

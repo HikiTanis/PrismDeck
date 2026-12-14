@@ -2,7 +2,7 @@ use crate::{harnesses, native_export::restore_path, Operation, OperationRequest}
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -128,11 +128,16 @@ fn group_trash_entries(provider: &str, entries: Vec<TrashRecord>) -> Vec<TrashGr
     }
 
     // Count all records per logical family root (main .jsonl path) across all batches for cross-batch disclosure.
-    let mut family_totals: std::collections::HashMap<PathBuf, usize> =
-        std::collections::HashMap::new();
-    for r in &entries {
+    let mut family_totals: HashMap<PathBuf, usize> = HashMap::new();
+    let mut children: HashMap<(&str, &Path), Vec<usize>> = HashMap::new();
+    for (index, r) in entries.iter().enumerate() {
         if let Some(root_file) = claude_family_stem_root(&r.original) {
             *family_totals.entry(root_file).or_insert(0) += 1;
+        }
+        // Index by batch and full ancestor path, preserving the sorted member
+        // order and keeping identically named families in other projects apart.
+        for dir in r.original.ancestors().filter(|p| p.ends_with("subagents")) {
+            children.entry((&r.batch_id, dir)).or_default().push(index);
         }
     }
 
@@ -146,11 +151,9 @@ fn group_trash_entries(provider: &str, entries: Vec<TrashRecord>) -> Vec<TrashGr
         };
         assigned[i] = true;
         let mut members = vec![entries[i].clone()];
-        for j in 0..entries.len() {
-            if !assigned[j]
-                && entries[j].batch_id == entries[i].batch_id
-                && entries[j].original.starts_with(&sub_dir)
-            {
+        let key = (entries[i].batch_id.as_str(), sub_dir.as_path());
+        for &j in children.get(&key).into_iter().flatten() {
+            if !assigned[j] {
                 assigned[j] = true;
                 members.push(entries[j].clone());
             }
@@ -393,7 +396,7 @@ pub(crate) fn operate(req: &OperationRequest) -> Result<Value> {
     }
     let cat = harnesses::read_native_catalog(provider, req.home.as_deref(), &req.language)?;
     let sessions: Vec<_> = cat.projects.into_iter().flat_map(|p| p.sessions).collect();
-    let parents: Vec<_> = sessions
+    let parents: HashSet<_> = sessions
         .iter()
         .filter(|s| ids.contains(&s.id) && !s.subagent)
         .filter_map(|s| {
@@ -405,7 +408,9 @@ pub(crate) fn operate(req: &OperationRequest) -> Result<Value> {
     let mut rows = Vec::new();
     for session in sessions {
         let path = Path::new(&session.path);
-        if !ids.contains(&session.id) && !parents.iter().any(|p| path.starts_with(p)) {
+        if !ids.contains(&session.id)
+            && (parents.is_empty() || !path.ancestors().any(|p| parents.contains(p)))
+        {
             continue;
         }
         let actual = path.canonicalize()?;
@@ -521,6 +526,94 @@ pub(crate) fn operate(req: &OperationRequest) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "synthetic file plan benchmark"]
+    fn benchmark_native_file_scopes() {
+        let dir = std::env::temp_dir().join(format!("prism-native-scope-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for (provider, folder) in [("claude-code","projects/p"), ("gemini-cli", "p/chats")] {
+            let root = dir.join(provider);
+            let source = root.join(folder);
+            fs::create_dir_all(&source).unwrap();
+            let content = "message ".repeat(256);
+            for i in 0..100 {
+                let id = format!("session-{i}");
+                let msg = json!({"sessionId":id,"type":"user","content":content,"message":{"content":"test"}});
+                if provider == "claude-code" {
+                    fs::write(source.join(format!("{id}.jsonl")), format!("{msg}\n").repeat(120)).unwrap();
+                } else {
+                    fs::write(source.join(format!("{id}.json")), json!({"sessionId":id,"messages":vec![msg;120]}).to_string()).unwrap();
+                }
+            }
+            let req: OperationRequest = serde_json::from_value(json!({
+                "provider":provider,"action":"planDelete","language":"en","home":root,"ids":["session-0"]
+            })).unwrap();
+            let mut times = Vec::new();
+            for i in 0..6 {
+                let start = std::time::Instant::now();
+                let plan = operate(&req).unwrap();
+                let elapsed = start.elapsed();
+                if i == 0 {
+                    eprintln!("{provider}: cold {elapsed:?}");
+                } else {
+                    times.push(elapsed);
+                }
+                assert_eq!(plan["sessions"][0]["id"], "session-0");
+            }
+            times.sort();
+            eprintln!("{provider}: hot median {:?}", times[2]);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn record(name: String, batch: &str) -> TrashRecord {
+        TrashRecord {
+            id: name.clone(),
+            path: name.clone().into(),
+            trash_path: name.clone().into(),
+            original: name.into(),
+            batch_id: batch.into(),
+        }
+    }
+
+    #[test]
+    fn claude_groups_keep_project_and_batch_boundaries() {
+        let groups = group_trash_entries("claude-code", vec![
+            record("projects/a/s.jsonl".into(), "b"),
+            record("projects/a/s/subagents/agent-1.jsonl".into(), "b"),
+            record("projects/a/s/subagents/agent-2.jsonl".into(), "older"),
+            record("projects/ab/s/subagents/agent-3.jsonl".into(), "b"),
+        ]);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].members.len(), 2);
+        assert!(groups[0].members[1].original.ends_with("agent-1.jsonl"));
+        assert_eq!(groups[0].other_related_in_trash, 1);
+        assert_eq!(groups[1].other_related_in_trash, 2);
+        assert_eq!(groups[2].other_related_in_trash, 0);
+    }
+
+    #[test]
+    #[ignore = "synthetic native batch benchmark"]
+    fn benchmark_native_batch_groups() {
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            let mut records = Vec::new();
+            for i in 0..1000 {
+                for name in [format!("projects/p/{i}.jsonl"), format!("projects/p/{i}/subagents/agent-1.jsonl")] {
+                    records.push(record(name, "b"));
+                }
+            }
+            let start = std::time::Instant::now();
+            let groups = group_trash_entries("claude-code", records);
+            times.push(start.elapsed());
+            assert_eq!(groups.len(), 1000);
+            assert!(groups.iter().all(|g| g.members.len() == 2));
+        }
+        times.sort();
+        eprintln!("Claude grouping median {:?}", times[1]);
+    }
+
     #[test]
     fn interrupted_trash_members_keep_batch_identity_and_restore_on_retry() {
         let root = std::env::temp_dir().join(format!("prism-stage-recovery-{}", std::process::id()));
@@ -560,6 +653,48 @@ mod tests {
         assert_eq!(operate(&req).unwrap()["items"], json!([]));
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn same_stamp_edits_and_late_subagents_invalidate_cached_delete_plans() {
+        let dir = std::env::temp_dir().join(format!("prism-headers-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for (provider, rel, before) in [
+            ("claude-code", "projects/p/s.jsonl", r#"{"sessionId":"s","type":"user","message":{"content":"old"}}"#),
+            ("gemini-cli", "p/chats/session-s.json", r#"{"sessionId":"s","messages":[{"type":"user","content":"old"}]}"#),
+            ("gemini-cli", "p/chats/session-s.jsonl", r#"{"$set":{"sessionId":"s","messages":[{"type":"user","content":"old"}]}}"#),
+        ] {
+            let root = dir.join(provider);
+            let path = root.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, before).unwrap();
+            let time = fs::metadata(&path).unwrap().modified().unwrap();
+            let mut req: OperationRequest = serde_json::from_value(json!({
+                "provider":provider,"action":"planDelete","language":"en","home":root,"ids":["s"]
+            })).unwrap();
+            let plan = operate(&req).unwrap();
+            assert_eq!(plan["sessions"][0]["title"], "old");
+            req.token = plan["token"].as_str().map(String::from);
+            fs::write(&path, before.replace("old", "new")).unwrap();
+            fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+            req.action = Operation::Delete;
+            assert!(operate(&req).is_err());
+            assert!(path.exists());
+            req.action = Operation::PlanDelete;
+            let updated = operate(&req).unwrap();
+            assert_eq!(updated["sessions"][0]["title"], "new");
+            if provider == "claude-code" {
+                req.token = updated["token"].as_str().map(String::from);
+                let child = root.join("projects/p/s/subagents/agent-a.jsonl");
+                fs::create_dir_all(child.parent().unwrap()).unwrap();
+                fs::write(&child, before).unwrap();
+                req.action = Operation::Delete;
+                assert!(operate(&req).is_err());
+                assert!(path.exists() && child.exists());
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn stale_plan_and_restore_conflict_leave_the_transcript_intact() {
         let root = std::env::temp_dir().join(format!("prism-trash-test-{}", std::process::id()));

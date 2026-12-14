@@ -577,12 +577,13 @@ export function CockpitView({
                 {displayedSessions.map((s) => {
                   const selected =
                     detail?.summary.provider === s.provider &&
-                    detail?.summary.sessionId === s.sessionId;
+                    detail?.summary.sessionId === s.sessionId &&
+                    detail?.summary.sessionPath === s.sessionPath;
                   const sTotal = s.inputTokens + s.outputTokens;
                   const barPct = Math.max(4, (sTotal / maxSessionTokens) * 100);
                   return (
                     <div
-                      key={`${s.provider}:${s.sessionId}`}
+                      key={`${s.provider}:${s.sessionId}:${s.sessionPath}`}
                       className={`telemetry-session-row pulse-row ${selected ? "selected" : ""}`}
                     >
                       <button
@@ -733,6 +734,7 @@ export function CockpitView({
                         projectTitle: detail.summary.projectTitle,
                         provider: detail.summary.provider,
                         sessionId: detail.summary.sessionId,
+                        sessionPath: detail.summary.sessionPath,
                       })
                     }
                   >
@@ -951,13 +953,13 @@ function LiveHero({
                 <Button
                   variant="primary"
                   onClick={() => {
-                    const match = snapshot?.sessions.find(
+                    const matches = snapshot?.sessions.filter(
                       (s) =>
                         s.sessionId === live.sessionId &&
                         s.provider === live.provider,
                     );
-                    if (match) {
-                      onSelectSession(match);
+                    if (matches?.length === 1) {
+                      onSelectSession(matches[0]);
                     } else {
                       onNavigateToVault({
                         provider: live.provider as Provider,

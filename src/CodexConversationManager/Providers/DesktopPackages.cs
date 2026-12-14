@@ -47,9 +47,15 @@ internal static class DesktopPackages
                 bundles = new List<string>(), sessions = new List<PackSession>(), projects = new List<PackProject>()
             };
             var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var selectedByProject = projects.Select(_ => new List<SessionInfo>()).ToArray();
+            var membership = projects.SelectMany((project, index) =>
+                project.Sessions.Distinct().Select(session => (session, index)))
+                .ToLookup(item => item.session, item => item.index);
+            foreach (var session in sessions)
+                foreach (int index in membership[session]) selectedByProject[index].Add(session);
             for (int i = 0; i < projects.Count; i++) {
                 var project = projects[i];
-                var chosen = sessions.Where(s => project.Sessions.Contains(s)).ToList();
+                var chosen = selectedByProject[i];
                 if (chosen.Count == 0) continue;
                 string key = "project-" + (i + 1).ToString("000");
                 string relative = "projects/" + key;

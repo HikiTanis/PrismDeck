@@ -48,24 +48,21 @@ internal static class ProjectStorageMetrics
 		while (pending.Count > 0)
 		{
 			string directory = pending.Pop();
-			IEnumerable<string> entries;
 			try
 			{
-				entries = Directory.EnumerateFileSystemEntries(directory);
-			}
-			catch
-			{
-				summary.SkippedCount++;
-				continue;
-			}
-
-			try
-			{
-				foreach (string entry in entries)
+				var folder = new DirectoryInfo(directory);
+				if ((folder.Attributes & FileAttributes.ReparsePoint) != 0)
+				{
+					summary.SkippedCount++;
+					continue;
+				}
+				// DirectoryInfo returns the size and attributes with the enumeration.
+				// Avoid reopening each file to query the same metadata twice.
+				foreach (var entry in folder.EnumerateFileSystemInfos())
 				{
 					try
 					{
-						FileAttributes attributes = File.GetAttributes(entry);
+						FileAttributes attributes = entry.Attributes;
 						if ((attributes & FileAttributes.ReparsePoint) != 0)
 						{
 							summary.SkippedCount++;
@@ -74,11 +71,11 @@ internal static class ProjectStorageMetrics
 						if ((attributes & FileAttributes.Directory) != 0)
 						{
 							summary.DirectoryCount++;
-							pending.Push(entry);
+							pending.Push(entry.FullName);
 						}
 						else
 						{
-							summary.TotalBytes += new FileInfo(entry).Length;
+							summary.TotalBytes += ((FileInfo)entry).Length;
 							summary.FileCount++;
 						}
 					}

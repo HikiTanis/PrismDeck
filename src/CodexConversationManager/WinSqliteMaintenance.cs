@@ -358,7 +358,7 @@ internal static partial class WinSqliteMaintenance
 		}
 	}
 
-	public static DesktopCatalogRemovalResult RemoveDesktopCatalogThreads(string codexHome, IEnumerable<string> threadIds)
+	public static DesktopCatalogRemovalResult RemoveDesktopCatalogThreads(string codexHome, IEnumerable<string> threadIds, CodexAppServerThreadDeletion.Batch owner = null)
 	{
 		List<string> ids = (threadIds ?? Enumerable.Empty<string>())
 			.Where((string id) => Guid.TryParse(id, out _))
@@ -401,7 +401,7 @@ internal static partial class WinSqliteMaintenance
 			{
 				return result;
 			}
-			CodexDesktopProjectRegistry.EnsureImportCanWrite(codexHome);
+			CodexDesktopProjectRegistry.EnsureImportCanWrite(codexHome, owner);
 			bool hasCatalogMetadata = TableExists(db, "local_thread_catalog_metadata") && ScalarInt(db, "select count(*) from local_thread_catalog_metadata where id=1") == 1;
 			string catalogRevision = hasCatalogMetadata ? Scalar(db, "select cast(catalog_revision as text) from local_thread_catalog_metadata where id=1") : "absent";
 			string backupPath = CreateConsistentBackup(db, result.DatabasePath, codexHome);

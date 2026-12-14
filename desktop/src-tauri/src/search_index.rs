@@ -161,7 +161,9 @@ pub fn open_index_db(db_path: &Path) -> Result<Connection, String> {
     }
     let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
     conn.execute_batch(
-        "CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
+        "PRAGMA secure_delete = ON;
+        BEGIN;
+        CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
             provider UNINDEXED,
             session_id UNINDEXED,
             project_title UNINDEXED,
@@ -174,14 +176,17 @@ pub fn open_index_db(db_path: &Path) -> Result<Connection, String> {
             key TEXT PRIMARY KEY,
             value INTEGER NOT NULL
         );
-        PRAGMA secure_delete = ON;
-        INSERT INTO sessions_fts(sessions_fts, rank) VALUES('secure-delete', 1);",
+        INSERT INTO sessions_fts(sessions_fts, rank) VALUES('secure-delete', 1);
+        COMMIT;",
     )
     .map_err(|e| e.to_string())?;
     Ok(conn)
 }
 
 pub fn is_project_excluded(project_path: &str, excluded: &[String]) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
     let norm = normalize_path_cmp(project_path);
     if norm.is_empty() {
         return false;
@@ -198,21 +203,13 @@ pub fn is_project_excluded(project_path: &str, excluded: &[String]) -> bool {
 }
 
 fn normalize_path_cmp(p: &str) -> String {
-    let path = p.trim().replace('\\', "/");
-    let unified = if path == "/" {
-        path
-    } else {
-        path.trim_end_matches('/').to_owned()
-    };
+    let mut path = p.trim().replace('\\', "/");
+    if path != "/" {
+        path.truncate(path.trim_end_matches('/').len());
+    }
     #[cfg(windows)]
-    {
-        unified.to_ascii_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        // Preserve case sensitivity on macOS/Linux volumes!
-        unified
-    }
+    path.make_ascii_lowercase();
+    path
 }
 
 pub fn index_status(db_path: &Path, settings: &PrivacyAndSearchSettings) -> SearchIndexStatus {
@@ -234,10 +231,26 @@ pub fn index_status(db_path: &Path, settings: &PrivacyAndSearchSettings) -> Sear
                 (cnt, meta("failed_sessions"), meta("title_only_sessions"))
             })
             .unwrap_or((0, 0, 0));
+    status_with_counts(
+        db_path,
+        settings,
+        count,
+        failed_sessions,
+        title_only_sessions,
+    )
+}
+
+fn status_with_counts(
+    db_path: &Path,
+    settings: &PrivacyAndSearchSettings,
+    indexed_sessions: usize,
+    failed_sessions: usize,
+    title_only_sessions: usize,
+) -> SearchIndexStatus {
     let db_bytes = fs::metadata(db_path).map(|m| m.len()).unwrap_or(0);
     SearchIndexStatus {
         enabled: settings.content_index_enabled,
-        indexed_sessions: count,
+        indexed_sessions,
         failed_sessions,
         title_only_sessions,
         db_bytes,
@@ -259,32 +272,49 @@ fn clear_existing_index(db_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// Provider, session ID and project path are UNINDEXED. Scan once per batch,
+// then delete by rowid after releasing the read cursor on the same transaction.
+fn purge_matching(
+    conn: &mut Connection,
+    select: &str,
+    params: impl rusqlite::Params,
+    matches: impl Fn(&str) -> bool,
+) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    let mut rowids = Vec::new();
+    {
+        let mut stmt = tx.prepare(select)?;
+        let mut rows = stmt.query(params)?;
+        while let Some(row) = rows.next()? {
+            if matches(row.get_ref(1)?.as_str()?) {
+                rowids.push(row.get::<_, i64>(0)?);
+            }
+        }
+    }
+    let mut removed = 0;
+    if !rowids.is_empty() {
+        let mut delete = tx.prepare("DELETE FROM sessions_fts WHERE rowid=?1")?;
+        for rowid in rowids {
+            removed += delete.execute([rowid])?;
+        }
+    }
+    tx.commit()?;
+    Ok(removed)
+}
+
 fn purge_excluded_projects(db_path: &Path, exclusions: &[String]) -> Result<(), String> {
     if exclusions.is_empty() {
         return Ok(());
     }
     let mut conn = open_index_db(db_path)?;
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    let mut excluded = Vec::new();
-    {
-        let mut stmt = tx
-            .prepare("SELECT rowid, project_path FROM sessions_fts")
-            .map_err(|e| e.to_string())?;
-        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
-        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            let path: String = row.get(1).map_err(|e| e.to_string())?;
-            if is_project_excluded(&path, exclusions) {
-                excluded.push(row.get::<_, i64>(0).map_err(|e| e.to_string())?);
-            }
-        }
-    }
-    if !excluded.is_empty() {
-        for rowid in excluded {
-            tx.execute("DELETE FROM sessions_fts WHERE rowid=?1", [rowid])
-                .map_err(|e| e.to_string())?;
-        }
-    }
-    tx.commit().map_err(|e| e.to_string())
+    purge_matching(
+        &mut conn,
+        "SELECT rowid, project_path FROM sessions_fts",
+        [],
+        |path| is_project_excluded(path, exclusions),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 
 /// Immediately removes deleted sessions from FTS5 so deleted conversations never linger in search results.
@@ -303,22 +333,22 @@ pub fn purge_sessions(
         return Ok(0);
     }
     let mut conn = open_index_db(db_path)?;
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    let mut removed = 0usize;
-    for id in session_ids {
-        removed += tx
-            .execute(
-                "DELETE FROM sessions_fts WHERE provider = ?1 AND session_id = ?2",
-                params![provider, id],
-            )
-            .map_err(|e| e.to_string())?;
-    }
-    tx.commit().map_err(|e| e.to_string())?;
-    Ok(removed)
+    let ids: HashSet<_> = session_ids.iter().map(String::as_str).collect();
+    purge_matching(
+        &mut conn,
+        "SELECT rowid, session_id FROM sessions_fts WHERE provider = ?1",
+        [provider],
+        |id| ids.contains(id),
+    )
+    .map_err(|e| e.to_string())
 }
 
+const INSERT_DOCUMENT: &str = "INSERT INTO sessions_fts
+    (provider, session_id, project_title, project_path, session_path, title, body)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+
 fn insert_session_document(
-    conn: &Connection,
+    insert: &mut rusqlite::Statement<'_>,
     provider: &str,
     session_id: &str,
     project_title: &str,
@@ -327,13 +357,32 @@ fn insert_session_document(
     title: &str,
     body: &str,
 ) -> Result<(), String> {
-    conn.execute(
-        "INSERT INTO sessions_fts (provider, session_id, project_title, project_path, session_path, title, body)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![provider, session_id, project_title, project_path, session_path, title, body],
-    )
-    .map_err(|e| e.to_string())?;
+    insert
+        .execute(params![
+            provider,
+            session_id,
+            project_title,
+            project_path,
+            session_path,
+            title,
+            body
+        ])
+        .map_err(|e| e.to_string())?;
+    // A reset statement retains its bound text. Release the previous document
+    // before the reader allocates the next conversation.
+    insert.clear_bindings();
     Ok(())
+}
+
+fn join_message_text(messages: Vec<crate::harnesses::NativeMessage>) -> String {
+    let mut messages = messages.into_iter();
+    let mut body = messages.next().map(|m| m.text).unwrap_or_default();
+    body.reserve_exact(messages.as_slice().iter().map(|m| m.text.len() + 1).sum());
+    for message in messages {
+        body.push('\n');
+        body.push_str(&message.text);
+    }
+    body
 }
 
 pub fn rebuild_index(
@@ -376,6 +425,8 @@ pub fn rebuild_index(
         "codex",
         "gemini-cli",
     ];
+    let mut insert = tx.prepare(INSERT_DOCUMENT).map_err(|e| e.to_string())?;
+    let mut indexed_sessions = 0usize;
     let mut failed_sessions = 0usize;
     let mut title_only_sessions = 0usize;
     for provider in providers {
@@ -386,13 +437,13 @@ pub fn rebuild_index(
             continue;
         };
         let mut seen = HashSet::new();
-        for project in catalog.projects {
+        for project in &catalog.projects {
             if is_project_excluded(&project.path, &settings.excluded_projects) {
                 continue;
             }
-            for session in project.sessions {
+            for session in &project.sessions {
                 check_generation()?;
-                if !seen.insert((session.id.clone(), session.path.clone())) {
+                if !seen.insert((session.id.as_str(), session.path.as_str())) {
                     continue;
                 }
                 let body = match read_native_messages_for_index(
@@ -402,11 +453,7 @@ pub fn rebuild_index(
                     Some(&session.path),
                 ) {
                     Ok(messages) => {
-                        let text = messages
-                            .into_iter()
-                            .map(|m| m.text)
-                            .collect::<Vec<_>>()
-                            .join("\n");
+                        let text = join_message_text(messages);
                         if text.trim().is_empty() {
                             title_only_sessions += 1;
                         }
@@ -418,8 +465,9 @@ pub fn rebuild_index(
                         String::new()
                     }
                 };
+                check_generation()?;
                 insert_session_document(
-                    &tx,
+                    &mut insert,
                     provider,
                     &session.id,
                     &project.title,
@@ -428,9 +476,11 @@ pub fn rebuild_index(
                     &session.title,
                     &body,
                 )?;
+                indexed_sessions += 1;
             }
         }
     }
+    drop(insert);
     tx.execute(
         "INSERT OR REPLACE INTO index_meta(key, value) VALUES ('failed_sessions', ?1), ('title_only_sessions', ?2)",
         params![failed_sessions, title_only_sessions],
@@ -438,7 +488,13 @@ pub fn rebuild_index(
     .map_err(|e| e.to_string())?;
     check_generation()?;
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(index_status(db_path, settings))
+    Ok(status_with_counts(
+        db_path,
+        settings,
+        indexed_sessions,
+        failed_sessions,
+        title_only_sessions,
+    ))
 }
 
 pub fn search_index(
@@ -469,41 +525,127 @@ pub fn search_index(
                     snippet(sessions_fts, 6, '[', ']', '…', 20)
              FROM sessions_fts
              WHERE sessions_fts MATCH ?1
-             ORDER BY rank",
+             ORDER BY rank LIMIT ?2",
         )
         .map_err(|e| e.to_string())?;
 
+    // Exclusions are applied by normalized path, so a hidden high-ranking
+    // document must never consume one of the user's visible result slots.
+    let sql_limit = if settings.excluded_projects.is_empty() {
+        i64::try_from(limit).unwrap_or(i64::MAX)
+    } else {
+        -1
+    };
     let rows = stmt
-        .query_map([fts_query], |r| {
-            Ok(SearchHit {
+        .query_map(params![fts_query, sql_limit], |r| {
+            let project_path = r.get_ref(4)?.as_str()?;
+            if is_project_excluded(project_path, &settings.excluded_projects) {
+                return Ok(None);
+            }
+            Ok(Some(SearchHit {
                 provider: r.get(0)?,
                 session_id: r.get(1)?,
                 title: r.get(2)?,
                 project_title: r.get(3)?,
-                project_path: r.get(4)?,
+                project_path: project_path.to_owned(),
                 session_path: r.get(5)?,
                 snippet: r.get(6)?,
-            })
+            }))
         })
         .map_err(|e| e.to_string())?;
-
-    let mut hits = Vec::new();
-    for row in rows {
-        let hit = row.map_err(|e| e.to_string())?;
-        if !is_project_excluded(&hit.project_path, &settings.excluded_projects) {
-            hits.push(hit);
-            if hits.len() >= limit {
-                break;
-            }
-        }
-    }
-    Ok(hits)
+    rows.filter_map(Result::transpose)
+        .take(limit)
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::telemetry::now_ms;
+
+    #[test]
+    #[ignore = "synthetic FTS bulk purge benchmark"]
+    fn benchmark_bulk_purge() {
+        let dir = std::env::temp_dir().join(format!("prism-fts-bench-{}", now_ms()));
+        let db = dir.join("fts.db");
+        let mut conn = open_index_db(&db).unwrap();
+        let body = "indexed words ".repeat(1500);
+        let ids: Vec<_> = (0..120).map(|i| format!("s-{i}")).collect();
+        let tx = conn.transaction().unwrap();
+        let mut insert = tx.prepare(INSERT_DOCUMENT).unwrap();
+        for i in 0..1200 {
+            insert_session_document(
+                &mut insert,
+                "codex",
+                &format!("s-{i}"),
+                "p",
+                "/p",
+                "/s",
+                "title",
+                &body,
+            )
+            .unwrap();
+        }
+        drop(insert);
+        tx.commit().unwrap();
+        drop(conn);
+        let start = std::time::Instant::now();
+        assert_eq!(purge_sessions(&db, "codex", &ids).unwrap(), ids.len());
+        eprintln!("bulk purge {:?}", start.elapsed());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bulk_purge_removes_all_matching_paths_only_for_the_selected_provider() {
+        let dir = std::env::temp_dir().join(format!("prism-fts-ids-{}", now_ms()));
+        let db = dir.join("fts.db");
+        {
+            let conn = open_index_db(&db).unwrap();
+            let mut insert = conn.prepare(INSERT_DOCUMENT).unwrap();
+            for (provider, id, path) in [
+                ("codex", "shared", "a"),
+                ("codex", "shared", "b"),
+                ("codex", "shared-2", "c"),
+                ("codex", "独立'id", "d"),
+                ("claude-code", "shared", "e"),
+            ] {
+                insert_session_document(
+                    &mut insert,
+                    provider,
+                    id,
+                    "p",
+                    "/p",
+                    path,
+                    "title",
+                    "sharedtoken",
+                )
+                .unwrap();
+            }
+        }
+        let ids = [
+            "shared".into(),
+            "shared".into(),
+            "独立'id".into(),
+            "absent".into(),
+        ];
+        assert_eq!(purge_sessions(&db, "codex", &ids).unwrap(), 3);
+        assert_eq!(purge_sessions(&db, "codex", &ids).unwrap(), 0);
+        let settings = PrivacyAndSearchSettings {
+            content_index_enabled: true,
+            ..Default::default()
+        };
+        let hits = search_index(&db, &settings, "sharedtoken", 10).unwrap();
+        let paths: HashSet<_> = hits.iter().map(|h| h.session_path.as_str()).collect();
+        assert_eq!(paths, HashSet::from(["c", "e"]));
+        assert_eq!(
+            search_index(&db, &settings, "sharedtoken", 1)
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn opt_in_search_respects_exclusions_and_purges_deleted_sessions() {
@@ -515,8 +657,9 @@ mod tests {
         );
         assert!(!db.exists());
         let conn = open_index_db(&db).unwrap();
+        let mut insert = conn.prepare(INSERT_DOCUMENT).unwrap();
         insert_session_document(
-            &conn,
+            &mut insert,
             "antigravity",
             "s-keep",
             "KeepProj",
@@ -527,7 +670,7 @@ mod tests {
         )
         .unwrap();
         insert_session_document(
-            &conn,
+            &mut insert,
             "antigravity",
             "s-secret",
             "SecretProj",
@@ -537,6 +680,7 @@ mod tests {
             "We tested opencode token keys in secret repo.",
         )
         .unwrap();
+        drop(insert);
         drop(conn);
 
         // Disabled by default -> zero hits

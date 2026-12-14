@@ -32,7 +32,8 @@ internal static class DshService
     public static void EnsureClosed() => Call<object>(new { action = "offline", home = Home });
     public static ConversationReadResult ReadConversation(SessionInfo session)
     {
-        var result = Call<DshMessages>(new { action = "preview", home = Home, id = session.ThreadId });
+        var result = Call<DshMessages>(new { action = "preview", home = Home, id = session.ThreadId,
+            sessionPath = session.SessionPath, messagesOnly = true });
         foreach (ConversationMessage message in result.messages) {
             message.RoleLabel = message.IsUser ? UiLanguage.T("你") : "DeepSeek";
             if (DateTimeOffset.TryParse(message.DisplayTime, out var time)) message.DisplayTime = time.LocalDateTime.ToString("yyyy-MM-dd HH:mm");

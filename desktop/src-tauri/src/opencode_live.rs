@@ -191,20 +191,25 @@ impl Tracker {
             | "tool.failed" => None,
             _ => return,
         };
-        if !self.steps.contains_key(sid) && self.steps.len() >= 32 {
-            if let Some(oldest) = self
-                .steps
-                .iter()
-                .min_by_key(|(_, s)| s.last_seen)
-                .map(|(id, _)| id.clone())
-            {
-                self.steps.remove(&oldest);
+        // Deltas dominate this stream. Borrow the session key on the hot path.
+        let step = if let Some(step) = self.steps.get_mut(sid) {
+            step
+        } else {
+            if matches!(kind, "tool.success" | "tool.failed") {
+                return;
             }
-        }
-        if matches!(kind, "tool.success" | "tool.failed") && !self.steps.contains_key(sid) {
-            return;
-        }
-        let step = self.steps.entry(sid.to_owned()).or_default();
+            if self.steps.len() >= 32 {
+                if let Some(oldest) = self
+                    .steps
+                    .iter()
+                    .min_by_key(|(_, s)| s.last_seen)
+                    .map(|(id, _)| id.clone())
+                {
+                    self.steps.remove(&oldest);
+                }
+            }
+            self.steps.entry(sid.to_owned()).or_default()
+        };
         if matches!(kind, "step.started" | "step.start")
             || mid
                 .zip(step.message_id.as_deref())
@@ -459,13 +464,20 @@ pub fn spawn_opencode_sse_listener(
                 }
                 publish(tracker.snapshot(&url, true, Instant::now()));
                 let mut frames = SseFrames::default();
+                let mut was_active = false;
                 let mut deadline = tokio::time::Instant::now() + PUBLISH_INTERVAL;
                 loop {
                     if stop.load(Ordering::SeqCst) {
                         return;
                     }
                     if tokio::time::Instant::now() >= deadline {
-                        publish(tracker.snapshot(&url, true, Instant::now()));
+                        // Publish the transition back to idle once, then avoid allocations
+                        // and locking the shared state until the next session arrives.
+                        if was_active || !tracker.steps.is_empty() {
+                            let state = tracker.snapshot(&url, true, Instant::now());
+                            was_active = state.active;
+                            publish(state);
+                        }
                         deadline = tokio::time::Instant::now() + PUBLISH_INTERVAL;
                     }
                     match tokio::time::timeout_at(deadline, response.chunk()).await {
@@ -496,6 +508,20 @@ mod tests {
         sync::{mpsc, Mutex},
         thread,
     };
+
+    #[test]
+    fn orphan_tool_completion_does_not_evict_a_live_session() {
+        let mut tracker = Tracker::default();
+        let now = Instant::now();
+        for id in 0..32 {
+            tracker.event(
+                format!(r#"{{"type":"step.started","sessionID":"s{id}"}}"#).as_bytes(),
+                now,
+            );
+        }
+        tracker.event(br#"{"type":"tool.success","sessionID":"orphan"}"#, now);
+        assert_eq!(tracker.snapshot("localhost", true, now).generating_count, 32);
+    }
 
     #[test]
     fn first_token_uses_source_clocks_for_measured_latency() {

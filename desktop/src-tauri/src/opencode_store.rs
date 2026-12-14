@@ -2,12 +2,12 @@ use crate::{
     harnesses::default_home_for, native_export::opencode_dump, Operation, OperationRequest,
 };
 use rusqlite::{
-    params, params_from_iter, types::Value as Sql, Connection, OpenFlags, TransactionBehavior,
+    params, params_from_iter, types::ValueRef as Sql, Connection, OpenFlags, TransactionBehavior,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
 
@@ -31,18 +31,16 @@ fn open(home: &Path, write: bool) -> Result<Connection> {
     Ok(c)
 }
 fn exists(c: &Connection, table: &str) -> Result<bool> {
-    Ok(c.query_row(
+    Ok(c.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-        [table],
-        |r| r.get(0),
-    )?)
+    )?
+    .query_row([table], |r| r.get(0))?)
 }
 fn has(c: &Connection, table: &str, key: &str, id: &str) -> Result<bool> {
-    Ok(c.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {key}=?1)"),
-        [id],
-        |r| r.get(0),
-    )?)
+    Ok(c.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM {table} WHERE {key}=?1)"
+    ))?
+    .query_row([id], |r| r.get(0))?)
 }
 fn ident(v: &Value, key: &str) -> Result<String> {
     Ok(v[key]
@@ -51,14 +49,27 @@ fn ident(v: &Value, key: &str) -> Result<String> {
         .ok_or("Missing OpenCode identity")?
         .to_owned())
 }
-fn insert(c: &Connection, table: &str, row: &Value) -> Result<()> {
+fn insert(
+    c: &Connection,
+    schema: &mut HashMap<&'static str, BTreeSet<String>>,
+    table: &'static str,
+    row: &Value,
+) -> Result<()> {
     let obj = row.as_object().ok_or("Invalid OpenCode row")?;
-    let mut columns = c.prepare("SELECT name FROM pragma_table_info(?1)")?;
-    let allowed = columns
-        .query_map([table], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-    let mut names = Vec::new();
-    let mut values = Vec::new();
+    // The restore transaction pins the schema. Reuse only the target table's
+    // column list; every incoming row still undergoes all field and type checks.
+    let allowed = match schema.entry(table) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let mut columns = c.prepare_cached("SELECT name FROM pragma_table_info(?1)")?;
+            let names = columns
+                .query_map([table], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            entry.insert(names)
+        }
+    };
+    let mut names = Vec::with_capacity(obj.len());
+    let mut values = Vec::with_capacity(obj.len());
     for (k, v) in obj {
         if !allowed.contains(k) || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err(format!("目标数据库不支持字段 {table}.{k}").into());
@@ -66,7 +77,7 @@ fn insert(c: &Connection, table: &str, row: &Value) -> Result<()> {
         names.push(format!("\"{k}\""));
         values.push(match v {
             Value::Null => Sql::Null,
-            Value::String(s) => Sql::Text(s.clone()),
+            Value::String(s) => Sql::Text(s.as_bytes()),
             Value::Number(n) => {
                 if let Some(i) = n.as_i64() {
                     Sql::Integer(i)
@@ -78,18 +89,25 @@ fn insert(c: &Connection, table: &str, row: &Value) -> Result<()> {
         });
     }
     let slots = vec!["?"; names.len()].join(",");
-    c.execute(
-        &format!("INSERT INTO {table} ({}) VALUES ({slots})", names.join(",")),
-        params_from_iter(values),
-    )?;
+    c.prepare_cached(&format!(
+        "INSERT INTO {table} ({}) VALUES ({slots})",
+        names.join(",")
+    ))?
+    .execute(params_from_iter(
+        values
+            .into_iter()
+            .map(rusqlite::types::ToSqlOutput::Borrowed),
+    ))?;
     Ok(())
 }
 fn normalized(mut d: Value) -> Value {
     d.as_object_mut().unwrap().remove("project");
     for (key, _) in CHILDREN {
-        let mut rows = d[key].as_array().cloned().unwrap_or_default();
-        rows.sort_by_cached_key(Value::to_string);
-        d[key] = rows.into();
+        if let Some(rows) = d[key].as_array_mut() {
+            rows.sort_by_cached_key(Value::to_string);
+        } else {
+            d[key] = Value::Array(Vec::new());
+        }
     }
     d
 }
@@ -120,6 +138,7 @@ fn restore(c: &Connection, dumps: &[Value]) -> Result<usize> {
     let mut order: Vec<usize> = (0..dumps.len()).collect();
     order.sort_by_key(|&i| (depth_of(i), i));
 
+    let mut schema = HashMap::new();
     let mut pending = Vec::new();
     let mut seen = BTreeSet::new();
     for idx in order {
@@ -146,13 +165,11 @@ fn restore(c: &Connection, dumps: &[Value]) -> Result<usize> {
             {
                 return Err("请先用 OpenCode 创建含自定义命令的项目".into());
             }
-            insert(c, "project", p)?;
+            insert(c, &mut schema, "project", p)?;
         } else {
-            let path: Option<String> = c.query_row(
-                "SELECT worktree FROM project WHERE id=?1",
-                [&project],
-                |r| r.get(0),
-            )?;
+            let path: Option<String> = c
+                .prepare_cached("SELECT worktree FROM project WHERE id=?1")?
+                .query_row([&project], |r| r.get(0))?;
             if p["worktree"].as_str() != path.as_deref() {
                 return Err("目标项目路径冲突".into());
             }
@@ -168,7 +185,7 @@ fn restore(c: &Connection, dumps: &[Value]) -> Result<usize> {
             }
             continue;
         }
-        insert(c, "session", session)?;
+        insert(c, &mut schema, "session", session)?;
         pending.push(d);
     }
     for d in &pending {
@@ -191,7 +208,7 @@ fn restore(c: &Connection, dumps: &[Value]) -> Result<usize> {
                     if table == "part" && !messages.contains(&ident(row, "message_id")?) {
                         return Err("Part refers to another message".into());
                     }
-                    insert(c, table, row)?;
+                    insert(c, &mut schema, table, row)?;
                 }
             }
         }
@@ -213,6 +230,14 @@ pub(crate) fn import(home: &Path, dumps: &[Value], apply: bool) -> Result<Value>
 }
 
 const BIN: &str = "prismdeck_trash_v1";
+const SCOPE_BATCH: usize = 512;
+
+fn parameter_slots(count: usize) -> String {
+    (1..=count)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 /// Expand selected OpenCode session IDs to include all recursive descendant child sessions,
 /// ordered parent-before-child so backup and delete scopes stay 100% identical.
@@ -220,87 +245,154 @@ pub(crate) fn expand_family_ids(c: &Connection, ids: &[String]) -> Result<Vec<St
     if ids.is_empty() {
         return Err("请选择会话".into());
     }
-    let mut best_depth = std::collections::HashMap::<String, i64>::new();
-    for id in ids {
-        if !has(c, "session", "id", id)? {
-            return Err("会话列表已变化".into());
-        }
-        let mut q = c.prepare(
-            "WITH RECURSIVE family(id, depth) AS (
-                SELECT id, 0 FROM session WHERE id=?1
+    // UNION on identity alone terminates even if a corrupt tree contains a
+    // cycle. Including depth in the recursive key would visit it indefinitely.
+    let mut parents = HashMap::new();
+    for batch in ids.chunks(SCOPE_BATCH) {
+        let slots = parameter_slots(batch.len());
+        let mut q = c.prepare_cached(&format!(
+            "WITH RECURSIVE family(id) AS (
+                SELECT id FROM session WHERE id IN ({slots})
                 UNION
-                SELECT s.id, f.depth + 1 FROM session s JOIN family f ON s.parent_id = f.id
+                SELECT s.id FROM session s JOIN family f ON s.parent_id = f.id
              )
-             SELECT id, MIN(depth) FROM family GROUP BY id",
-        )?;
-        for row in q.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
-            let (sid, depth) = row?;
-            best_depth
-                .entry(sid)
-                .and_modify(|d| *d = (*d).min(depth))
-                .or_insert(depth);
+             SELECT s.id, s.parent_id FROM session s JOIN family f ON s.id=f.id"
+        ))?;
+        for row in q.query_map(params_from_iter(batch), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })? {
+            let (id, parent) = row?;
+            parents.insert(id, parent);
         }
     }
-    let mut ordered: Vec<(i64, String)> = best_depth.into_iter().map(|(id, d)| (d, id)).collect();
-    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    Ok(ordered.into_iter().map(|(_, id)| id).collect())
+    let seeds: BTreeSet<_> = ids.iter().map(String::as_str).collect();
+    if seeds.iter().any(|&id| !parents.contains_key(id)) {
+        return Err("会话列表已变化".into());
+    }
+    // Traverse from natural roots to verify acyclicity. Reset depth at each
+    // explicit selection to preserve the previous MIN(depth), id ordering.
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut ordered: Vec<(usize, &str)> = Vec::with_capacity(parents.len());
+    for (id, parent) in &parents {
+        if let Some(pid) = parent.as_deref().filter(|p| parents.contains_key(*p)) {
+            children.entry(pid).or_default().push(id);
+        } else if seeds.contains(id.as_str()) {
+            ordered.push((0, id));
+        } else {
+            return Err("会话关联已变化".into());
+        }
+    }
+    let mut cursor = 0;
+    while cursor < ordered.len() {
+        let (depth, id) = ordered[cursor];
+        cursor += 1;
+        if let Some(descendants) = children.remove(id) {
+            for child in descendants {
+                ordered.push((if seeds.contains(child) { 0 } else { depth + 1 }, child));
+            }
+        }
+    }
+    if ordered.len() != parents.len() {
+        return Err("OpenCode 会话存在循环父子关系，已停止操作。".into());
+    }
+    ordered.sort_unstable();
+    Ok(ordered.into_iter().map(|(_, id)| id.to_owned()).collect())
 }
 
-fn selected(c: &Connection, ids: &[String]) -> Result<Vec<Value>> {
+struct Selection {
+    sessions: Vec<Value>,
+    payload: String,
+}
+
+fn selected(c: &Connection, ids: &[String]) -> Result<Selection> {
     let set = expand_family_ids(c, ids)?;
-    let mut dumps = Vec::new();
-    for id in set {
+    // All sessions in this preview/delete share the same SQLite snapshot.
+    check_delete_schema(c)?;
+    // The two-sided ownership check joins parts to messages. Do this once per
+    // bounded batch instead of rescanning the entire database for every child.
+    for batch in set.chunks(SCOPE_BATCH) {
+        let slots = parameter_slots(batch.len());
         for (table, col) in [
             ("session_share", "session_id"),
             ("session_input", "session_id"),
             ("session_context_epoch", "session_id"),
             ("event_sequence", "aggregate_id"),
         ] {
-            if exists(c, table)? && has(c, table, col, &id)? {
+            if exists(c, table)?
+                && c.query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {col} IN ({slots}))"),
+                    params_from_iter(batch),
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
                 return Err(format!("该会话含 {table} 扩展状态，请在 OpenCode 中管理。").into());
             }
         }
-        // Reject dependent rows from newer schemas rather than silently cascading them.
-        for (parent, allowed) in [
-            (
-                "session",
-                &[
-                    "session",
-                    "message",
-                    "session_message",
-                    "todo",
-                    "part",
-                    "session_share",
-                    "session_input",
-                    "session_context_epoch",
-                ][..],
-            ),
-            ("message", &["part"][..]),
-            ("part", &[][..]),
-            ("todo", &[][..]),
-            ("session_message", &[][..]),
-        ] {
-            let mut q=c.prepare("SELECT m.name FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f WHERE m.type='table' AND f.\"table\"=?1")?;
-            for child in q.query_map([parent], |r| r.get::<_, String>(0))? {
-                if !allowed.contains(&child?.as_str()) {
-                    return Err("未知 OpenCode 关联表，已停止删除".into());
-                }
-            }
-        }
-        let d = opencode_dump(c, &id)?;
         let mismatch: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM part p LEFT JOIN message m ON m.id=p.message_id
-             WHERE (m.session_id=?1 AND p.session_id IS NOT ?1)
-                OR (p.session_id=?1 AND m.session_id IS NOT ?1))",
-            [&id],
+            &format!(
+                "SELECT EXISTS(
+                SELECT 1 FROM part p LEFT JOIN message m ON m.id=p.message_id
+                WHERE p.session_id IS NOT m.session_id
+                  AND (m.session_id IN ({slots}) OR p.session_id IN ({slots})))"
+            ),
+            params_from_iter(batch),
             |r| r.get(0),
         )?;
         if mismatch {
             return Err("Message ownership conflict".into());
         }
-        dumps.push(d);
     }
-    Ok(dumps)
+
+    // Retain only the preview rows and the exact serialized trash payload. Free
+    // each full transcript before loading the next, including during previews.
+    let mut sessions = Vec::with_capacity(set.len());
+    let mut payload = vec![b'['];
+    for id in set {
+        let dump = opencode_dump(c, &id)?;
+        if !sessions.is_empty() {
+            payload.push(b',');
+        }
+        serde_json::to_writer(&mut payload, &dump)?;
+        let s = &dump["session"];
+        sessions
+            .push(json!({"id":s["id"],"title":s["title"],"subagent":s["parent_id"].is_string()}));
+    }
+    payload.push(b']');
+    Ok(Selection {
+        sessions,
+        payload: String::from_utf8(payload)?,
+    })
+}
+
+// Reject dependent rows from newer schemas rather than silently cascading them.
+fn check_delete_schema(c: &Connection) -> Result<()> {
+    let mut q=c.prepare("SELECT m.name FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f WHERE m.type='table' AND f.\"table\"=?1")?;
+    for (parent, allowed) in [
+        (
+            "session",
+            &[
+                "session",
+                "message",
+                "session_message",
+                "todo",
+                "part",
+                "session_share",
+                "session_input",
+                "session_context_epoch",
+            ][..],
+        ),
+        ("message", &["part"][..]),
+        ("part", &[][..]),
+        ("todo", &[][..]),
+        ("session_message", &[][..]),
+    ] {
+        for child in q.query_map([parent], |r| r.get::<_, String>(0))? {
+            if !allowed.contains(&child?.as_str()) {
+                return Err("未知 OpenCode 关联表，已停止删除".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn operate(req: &OperationRequest) -> Result<Value> {
@@ -350,13 +442,11 @@ pub(crate) fn operate(req: &OperationRequest) -> Result<Value> {
             if req.project_mode.as_deref().is_some_and(|m| m != "none") {
                 return Err("仅支持会话清理".into());
             }
-            let dumps = selected(&tx, req.ids.as_deref().unwrap_or_default())?;
-            let payload = serde_json::to_string(&dumps)?;
-            let token = format!(
-                "{:x}",
-                Sha256::digest(serde_json::to_vec(&(&home, req.permanent, &payload))?)
-            );
-            let sessions:Vec<_>=dumps.iter().map(|d|json!({"id":d["session"]["id"],"title":d["session"]["title"],"subagent":d["session"]["parent_id"].is_string()})).collect();
+            let Selection { sessions, payload } =
+                selected(&tx, req.ids.as_deref().unwrap_or_default())?;
+            let mut hash = Sha256::new();
+            serde_json::to_writer(&mut hash, &(&home, req.permanent, &payload))?;
+            let token = format!("{:x}", hash.finalize());
             if matches!(req.action, Operation::PlanDelete) {
                 json!({"token":token,"sessions":sessions,"paths":[],"remaining":0})
             } else {
@@ -367,15 +457,21 @@ pub(crate) fn operate(req: &OperationRequest) -> Result<Value> {
                     tx.execute_batch("CREATE TABLE IF NOT EXISTS prismdeck_trash_v1(id TEXT PRIMARY KEY,title TEXT NOT NULL,created TEXT NOT NULL,bytes INTEGER NOT NULL,payload TEXT NOT NULL)")?;
                     tx.execute("INSERT INTO prismdeck_trash_v1 VALUES(lower(hex(randomblob(16))),?1,?2,?3,?4)",params![sessions[0]["title"].as_str().unwrap_or("OpenCode"),chrono::Local::now().to_rfc3339(),payload.len(),payload])?;
                 }
-                let mut ids = Vec::new();
+                let mut child_tables = Vec::new();
+                for table in ["part", "message", "todo", "session_message"] {
+                    if exists(&tx, table)? {
+                        child_tables
+                            .push(tx.prepare(&format!("DELETE FROM {table} WHERE session_id=?1"))?);
+                    }
+                }
+                let mut remove_session = tx.prepare("DELETE FROM session WHERE id=?1")?;
+                let mut ids = Vec::with_capacity(sessions.len());
                 for s in sessions {
                     let id = ident(&s, "id")?;
-                    for table in ["part", "message", "todo", "session_message"] {
-                        if exists(&tx, table)? {
-                            tx.execute(&format!("DELETE FROM {table} WHERE session_id=?1"), [&id])?;
-                        }
+                    for child in &mut child_tables {
+                        child.execute([&id])?;
                     }
-                    tx.execute("DELETE FROM session WHERE id=?1", [&id])?;
+                    remove_session.execute([&id])?;
                     ids.push(id);
                 }
                 json!({"count":ids.len(),"affectedIds":ids})
@@ -390,6 +486,158 @@ pub(crate) fn operate(req: &OperationRequest) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlapping_families_are_deduplicated_and_cycles_are_rejected() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE session(id TEXT PRIMARY KEY,parent_id TEXT);
+            INSERT INTO session VALUES ('z',NULL),('a','z'),('b','a'),('x','y'),('y','x');",
+        )
+        .unwrap();
+        assert_eq!(
+            expand_family_ids(&c, &["z".into()]).unwrap(),
+            ["z", "a", "b"]
+        );
+        let mut seeds = vec!["z".to_string(); SCOPE_BATCH];
+        seeds.push("a".into());
+        assert_eq!(expand_family_ids(&c, &seeds).unwrap(), ["a", "z", "b"]);
+        assert!(expand_family_ids(&c, &["z".into(), "missing".into()]).is_err());
+        assert!(expand_family_ids(&c, &["z".into(), "x".into()]).is_err());
+    }
+
+    #[test]
+    fn bulk_scope_rejects_cross_session_ownership_and_preserves_the_trash_payload() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE project(id TEXT PRIMARY KEY);
+            CREATE TABLE session(id TEXT PRIMARY KEY,project_id TEXT,parent_id TEXT,title TEXT);
+            CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER);
+            CREATE TABLE part(id TEXT PRIMARY KEY,session_id TEXT,message_id TEXT,time_created INTEGER);
+            INSERT INTO project VALUES('p');
+            INSERT INTO session VALUES('a','p',NULL,'A'),('b','p','a','B'),('c','p',NULL,'C');
+            INSERT INTO message VALUES('m','b',1);
+            INSERT INTO part VALUES('p','c','m',2);").unwrap();
+        let family = vec!["a".into()];
+        assert!(selected(&c, &family).is_err());
+        assert!(selected(&c, &["c".into()]).is_err());
+        assert!(selected(&c, &["a".into(), "c".into()]).is_err());
+        c.execute("UPDATE part SET session_id='b'", []).unwrap();
+        let original = vec![
+            opencode_dump(&c, "a").unwrap(),
+            opencode_dump(&c, "b").unwrap(),
+        ];
+        let result = selected(&c, &family).unwrap();
+        assert_eq!(result.payload, serde_json::to_string(&original).unwrap());
+        c.execute_batch(
+            "CREATE TABLE session_share(session_id TEXT);
+                         INSERT INTO session_share VALUES ('b');",
+        )
+        .unwrap();
+        assert!(selected(&c, &family).is_err());
+        assert!(selected(&c, &["c".into()]).is_ok());
+    }
+
+    #[test]
+    #[ignore = "synthetic OpenCode plan and delete benchmark"]
+    fn benchmark_opencode_scope() {
+        let dir = std::env::temp_dir().join(format!("prism-oc-scope-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let c = Connection::open(dir.join("opencode.db")).unwrap();
+        c.execute_batch("CREATE TABLE project(id TEXT PRIMARY KEY,worktree TEXT);
+            CREATE TABLE session(id TEXT PRIMARY KEY,project_id TEXT,parent_id TEXT,title TEXT);
+            CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,data TEXT);
+            CREATE TABLE part(id TEXT PRIMARY KEY,session_id TEXT,message_id TEXT,time_created INTEGER,data TEXT);
+            CREATE INDEX parts_session ON part(session_id);
+            CREATE INDEX messages_session ON message(session_id);
+            INSERT INTO project VALUES('p','work');
+            WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<119)
+            INSERT INTO session SELECT 's'||i, 'p', CASE WHEN i%2=1 THEN 's'||(i-1) END, 'test' FROM n;
+            WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<5999)
+            INSERT INTO message SELECT 'm'||i, 's'||(i/50), i, 'hello' FROM n;
+            INSERT INTO part SELECT 'p'||id,session_id,id,time_created,'text' FROM message;").unwrap();
+        let ids: Vec<_> = (0..120).step_by(2).map(|i| format!("s{i}")).collect();
+        let mut req: OperationRequest = serde_json::from_value(json!({
+            "provider":"opencode","action":"planDelete","language":"en","home":dir,"ids":ids
+        }))
+        .unwrap();
+        let start = std::time::Instant::now();
+        let plan = operate(&req).unwrap();
+        let preview = start.elapsed();
+        assert_eq!(plan["sessions"].as_array().unwrap().len(), 120);
+        req.action = Operation::Delete;
+        req.token = plan["token"].as_str().map(String::from);
+        let start = std::time::Instant::now();
+        let result = operate(&req).unwrap();
+        eprintln!("Preview {preview:?}, delete {:?}", start.elapsed());
+        assert_eq!(result["count"], 120);
+        assert_eq!(
+            c.query_row("SELECT COUNT(*) FROM part", [], |r| r.get::<_, usize>(0))
+                .unwrap(),
+            0
+        );
+        drop(c);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reusing_table_columns_still_validates_each_row_and_scalar_type() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE message(id TEXT PRIMARY KEY, data TEXT)")
+            .unwrap();
+        let mut schema = HashMap::new();
+        insert(
+            &db,
+            &mut schema,
+            "message",
+            &json!({"id":"a","data":"消息"}),
+        )
+        .unwrap();
+        assert!(insert(
+            &db,
+            &mut schema,
+            "message",
+            &json!({"id":"b","extra":"unknown"})
+        )
+        .is_err());
+        assert!(insert(&db, &mut schema, "message", &json!({"id":"c","data":[]})).is_err());
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM message", [], |r| r.get::<_, usize>(0))
+                .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    #[ignore = "synthetic native batch benchmark"]
+    fn benchmark_native_batch_restore() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA foreign_keys=ON;
+            CREATE TABLE project(id TEXT PRIMARY KEY,worktree TEXT);
+            CREATE TABLE session(id TEXT PRIMARY KEY,project_id TEXT REFERENCES project(id));
+            CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT REFERENCES session(id),data TEXT);
+            CREATE TABLE part(id TEXT PRIMARY KEY,session_id TEXT REFERENCES session(id),message_id TEXT REFERENCES message(id),data TEXT);").unwrap();
+        let docs: Vec<_> = (0..100).map(|s| {
+            let id = format!("s-{s}");
+            let messages: Vec<_> = (0..100).map(|m| json!({"id":format!("m-{s}-{m}"),"session_id":id,"data":"sample"})).collect();
+            let parts: Vec<_> = (0..100).map(|m| json!({"id":format!("p-{s}-{m}"),"session_id":id,"message_id":format!("m-{s}-{m}"),"data":"sample"})).collect();
+            json!({"project":[{"id":"p","worktree":"work"}],"session":{"id":id,"project_id":"p"},"messages":messages,"parts":parts})
+        }).collect();
+        let mut durations = Vec::new();
+        for _ in 0..5 {
+            let tx = db.transaction().unwrap();
+            let start = std::time::Instant::now();
+            assert_eq!(restore(&tx, &docs).unwrap(), docs.len());
+            durations.push(start.elapsed());
+            assert_eq!(
+                tx.query_row("SELECT COUNT(*) FROM part", [], |r| r.get::<_, usize>(0))
+                    .unwrap(),
+                10_000
+            );
+            tx.rollback().unwrap();
+        }
+        durations.sort();
+        eprintln!("OpenCode restore median {:?}", durations[2]);
+    }
+
     #[test]
     fn import_trash_restore_conflicts_and_purge_are_atomic() {
         let dir = std::env::temp_dir().join(format!("prism-oc-roundtrip-{}", std::process::id()));

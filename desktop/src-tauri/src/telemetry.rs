@@ -483,34 +483,82 @@ struct CachedFileSummary {
     seen: bool,
 }
 
+type SummaryRow = (SessionTelemetrySummary, Vec<SubscriptionQuota>);
+
 impl FileSummaryCache {
+    pub fn invalidate_provider(&mut self, provider: &str) {
+        self.entries.retain(|_, entry| entry.summary.provider != provider);
+    }
+
     pub fn set_reference_prices(&mut self, prices: crate::reference_prices::Prices) {
         if self.reference_prices != prices { self.entries.clear(); self.reference_prices = prices; }
     }
-    fn summary(
+    fn lookup(
         &mut self,
         path: &Path,
         provider: &str,
-        read: impl FnOnce() -> Result<(SessionTelemetryDetail, Vec<SubscriptionQuota>), String>,
-    ) -> Result<(SessionTelemetrySummary, Vec<SubscriptionQuota>), String> {
-        let revision = || crate::history::source_stamp(provider, path);
-        let before = revision();
-        if let Some(hit) = self.entries.get_mut(path) {
-            if before == Some(hit.revision) && hit.summary.provider == provider {
-                hit.seen = true;
-                let mut current = hit.summary.clone();
-                current.active_recently = now_ms().saturating_sub(current.updated_ms) < 300_000;
-                return Ok((current, hit.quotas.clone()));
-            }
+        stamp: Option<crate::history::SourceStamp>,
+    ) -> Option<SummaryRow> {
+        let hit = self.entries.get_mut(path)?;
+        if stamp != Some(hit.revision) || hit.summary.provider != provider {
+            return None;
         }
-        let (detail, quotas) = read()?;
-        let detail = detail.with_reference_prices(&self.reference_prices);
-        if let Some(stable) = before.filter(|_| before == revision()) {
-            self.entries.insert(path.to_owned(), CachedFileSummary {
-                revision: stable, summary: detail.summary.clone(), quotas: quotas.clone(), seen: true,
+        hit.seen = true;
+        let mut current = hit.summary.clone();
+        current.active_recently = now_ms().saturating_sub(current.updated_ms) < 300_000;
+        Some((current, hit.quotas.clone()))
+    }
+
+    // Keep the original order (including quota tie breaks). Workers touch only
+    // independent cache misses and drop full call details before taking another job.
+    fn scan_files(
+        &mut self,
+        provider: &str,
+        paths: impl IntoIterator<Item = PathBuf>,
+        read: impl Fn(&Path) -> Result<(SessionTelemetryDetail, Vec<SubscriptionQuota>), String> + Sync,
+    ) -> Vec<SummaryRow> {
+        let mut results = Vec::new();
+        let mut pending = Vec::new();
+        for path in paths {
+            let stamp = crate::history::source_stamp(provider, &path);
+            let hit = self.lookup(&path, provider, stamp);
+            if hit.is_none() {
+                pending.push((results.len(), path, stamp));
+            }
+            results.push(hit);
+        }
+        if !pending.is_empty() {
+            // Start larger files first. Use the calling worker alone for a single change.
+            pending.sort_unstable_by_key(|(_, _, stamp)| stamp.map(|s| (s.0).0));
+            let count = if pending.len() == 1 { 1 } else {
+                std::thread::available_parallelism().map_or(1, usize::from).min(4).min(pending.len())
+            };
+            let jobs = Mutex::new(pending);
+            let prices = &self.reference_prices;
+            let entries = &mut self.entries;
+            let output = Mutex::new((&mut results, entries));
+            let work = || loop {
+                let Some((index, path, before)) = jobs.lock().unwrap().pop() else { break };
+                let Ok((detail, quotas)) = read(&path) else { continue };
+                let summary = detail.with_reference_prices(prices).summary;
+                let stable = before.filter(|_| before == crate::history::source_stamp(provider, &path));
+                let mut out = output.lock().unwrap();
+                if let Some(revision) = stable {
+                    out.1.insert(path, CachedFileSummary {
+                        revision, summary: summary.clone(), quotas: quotas.clone(), seen: true,
+                    });
+                }
+                out.0[index] = Some((summary, quotas));
+            };
+            std::thread::scope(|scope| {
+                for _ in 1..count {
+                    // If the OS is out of threads the caller can drain the queue.
+                    let _ = std::thread::Builder::new().spawn_scoped(scope, work);
+                }
+                work();
             });
         }
-        Ok((detail.summary, quotas))
+        results.into_iter().flatten().collect()
     }
 }
 
@@ -559,37 +607,21 @@ fn scan_antigravity_telemetry(home: &Path, cache: &mut FileSummaryCache) -> Vec<
         }
     }
 
-    if let Ok(entries) = fs::read_dir(&brain_dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if !p.is_dir() {
-                continue;
+    let paths = crate::history::history_paths("antigravity", home);
+    for (mut summary, _) in cache.scan_files("antigravity", paths, |path| {
+        let id = crate::history::antigravity_session_id(path).ok_or("Missing session ID")?;
+        parse_antigravity_transcript_detail(path, &id, None, &id, "Antigravity", "")
+            .map(|detail| (detail, Vec::new()))
+    }) {
+        if let Some((title, ws, parent_id)) = meta_by_id.get(&summary.session_id) {
+            summary.title.clone_from(title);
+            if !ws.is_empty() {
+                summary.project_title = project_title_from_path(ws);
             }
-            let id = entry.file_name().to_string_lossy().to_string();
-            let transcript = antigravity_transcript(&p);
-            if !transcript.is_file() {
-                continue;
-            }
-            let (title, ws, parent_id) = meta_by_id
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| (id.clone(), String::new(), None));
-            let proj_title = if ws.is_empty() {
-                "Antigravity".to_string()
-            } else {
-                project_title_from_path(&ws)
-            };
-            if let Ok((mut summary, _)) = cache.summary(&transcript, "antigravity", || {
-                parse_antigravity_transcript_detail(&transcript, &id, parent_id.clone(), &title, &proj_title, &ws)
-                    .map(|detail| (detail, Vec::new()))
-            }) {
-                summary.title = title;
-                summary.project_title = proj_title;
-                summary.project_path = ws;
-                summary.parent_id = parent_id;
-                out.push(summary);
-            }
+            summary.project_path.clone_from(ws);
+            summary.parent_id.clone_from(parent_id);
         }
+        out.push(summary);
     }
     out
 }
@@ -627,23 +659,10 @@ fn read_opencode_session(
     session_id: &str,
     (title, dir, updated_ms, parent_id): (String, String, i64, Option<String>),
 ) -> Result<SessionTelemetryDetail, String> {
-    let mut parts_by_msg: HashMap<String, Vec<Value>> = HashMap::new();
-    if let Ok(mut stmt) = conn
-        .prepare("SELECT message_id, data FROM part WHERE session_id = ?1 ORDER BY time_created ASC")
-    {
-        if let Ok(rows) = stmt.query_map([session_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }) {
-            for (mid, raw) in rows.flatten() {
-                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                    parts_by_msg.entry(mid).or_default().push(v);
-                }
-            }
-        }
-    }
+    let mut parts_by_msg = crate::harnesses::opencode_parts(conn, session_id, true);
 
     let mut stmt = conn
-        .prepare("SELECT id, time_created, data FROM message WHERE session_id = ?1 ORDER BY time_created ASC")
+        .prepare_cached("SELECT id, time_created, data FROM message WHERE session_id = ?1 ORDER BY time_created ASC")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map([session_id], |r| {
@@ -723,14 +742,10 @@ fn read_opencode_session(
 
         let mut has_text = false;
         let mut call_tool_names = Vec::new();
-        if let Some(parts) = parts_by_msg.get(&msg_id) {
+        if let Some(parts) = parts_by_msg.remove(&msg_id) {
             for p in parts {
                 match p.get("type").and_then(|s| s.as_str()).unwrap_or("") {
-                    "text" => {
-                        if p.get("text").and_then(|s| s.as_str()).map(|s| !s.trim().is_empty()).unwrap_or(false) {
-                            has_text = true;
-                        }
-                    }
+                    "text" => has_text = true,
                     "tool" => {
                         let name = p.get("tool").and_then(|s| s.as_str()).unwrap_or("tool").to_string();
                         let status = p.pointer("/state/status").and_then(|s| s.as_str()).unwrap_or("unknown").to_string();
@@ -915,6 +930,7 @@ pub fn parse_claude_code_session_detail(
     path: &Path,
 ) -> Result<SessionTelemetryDetail, String> {
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut sidechain = false;
     let mut session_id = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -944,7 +960,8 @@ pub fn parse_claude_code_session_detail(
                 session_id = sid.to_string();
             }
         }
-        if parent_id.is_none() && v.get("isSidechain").and_then(|b| b.as_bool()) == Some(true) {
+        sidechain |= v["isSidechain"].as_bool() == Some(true);
+        if parent_id.is_none() && sidechain {
             if let Some(p) = v
                 .get("parentSessionId")
                 .or_else(|| v.get("parentUuid"))
@@ -1070,6 +1087,7 @@ pub fn parse_claude_code_session_detail(
         });
     }
 
+    let (session_id, parent_id) = crate::harnesses::claude_identity(path, &session_id, sidechain, parent_id);
     let proj_title = if cwd.is_empty() {
         "Claude Code".to_string()
     } else {
@@ -1204,13 +1222,10 @@ fn scan_claude_code_telemetry(
             })
             .collect();
         files.sort_by(|a, b| b.1.cmp(&a.1));
-        for (p, _) in files.into_iter().take(30) {
-            if let Ok((summary, _)) = cache.summary(&p, "claude-code", || {
-                parse_claude_code_session_detail(&p).map(|detail| (detail, Vec::new()))
-            }) {
-                sessions.push(summary);
-            }
-        }
+        let paths = files.into_iter().take(30).map(|(p, _)| p);
+        sessions.extend(cache.scan_files("claude-code", paths, |p| {
+            parse_claude_code_session_detail(p).map(|detail| (detail, Vec::new()))
+        }).into_iter().map(|row| row.0));
     }
     let statusline_path = statusline_override
         .filter(|s| !s.trim().is_empty())
@@ -1478,13 +1493,12 @@ fn scan_codex_telemetry(home: &Path, cache: &mut FileSummaryCache) -> (Vec<Sessi
 
     let mut out = Vec::new();
     let mut latest_quotas:Vec<SubscriptionQuota> = Vec::new();
-    for (p, _) in files.into_iter().take(20) {
-        if let Ok((summary, quotas)) = cache.summary(&p, "codex", || parse_codex_session_detail(&p)) {
-            if !quotas.is_empty() && (latest_quotas.is_empty() || quotas[0].observed_ms > latest_quotas[0].observed_ms) {
-                latest_quotas = quotas;
-            }
-            out.push(summary);
+    let paths = files.into_iter().take(20).map(|(p, _)| p);
+    for (summary, quotas) in cache.scan_files("codex", paths, parse_codex_session_detail) {
+        if !quotas.is_empty() && (latest_quotas.is_empty() || quotas[0].observed_ms > latest_quotas[0].observed_ms) {
+            latest_quotas = quotas;
         }
+        out.push(summary);
     }
     (out, latest_quotas)
 }
@@ -1495,6 +1509,10 @@ pub(crate) fn gemini_document(path: &Path) -> Result<Value,String> {
     if path.extension().is_none_or(|ext| ext != "jsonl") {
         return serde_json::from_reader(reader).map_err(|e| e.to_string());
     }
+    gemini_jsonl_document(reader)
+}
+
+pub(crate) fn gemini_jsonl_document(reader: impl BufRead) -> Result<Value, String> {
     let mut doc = serde_json::json!({});
     let mut messages = Vec::<Value>::new();
     let mut positions = HashMap::<String,usize>::new();
@@ -1706,24 +1724,9 @@ pub fn parse_gemini_cli_session_detail(path: &Path) -> Result<SessionTelemetryDe
 }
 
 fn scan_gemini_cli_telemetry(home: &Path, cache: &mut FileSummaryCache) -> Vec<SessionTelemetrySummary> {
-    if !home.is_dir() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for entry in WalkDir::new(home).max_depth(3).into_iter().flatten() {
-        let p = entry.path();
-        if p.is_file()
-            && matches!(p.extension().and_then(|e| e.to_str()),Some("json" | "jsonl"))
-            && p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()) == Some("chats")
-        {
-            if let Ok((summary, _)) = cache.summary(p, "gemini-cli", || {
-                parse_gemini_cli_session_detail(p).map(|detail| (detail, Vec::new()))
-            }) {
-                out.push(summary);
-            }
-        }
-    }
-    out
+    cache.scan_files("gemini-cli", crate::history::history_paths("gemini-cli", home), |p| {
+        parse_gemini_cli_session_detail(p).map(|detail| (detail, Vec::new()))
+    }).into_iter().map(|row| row.0).collect()
 }
 
 pub fn build_cached_telemetry_snapshot(
@@ -1783,11 +1786,9 @@ pub fn build_cached_telemetry_snapshot(
     let gm_sessions = scan_gemini_cli_telemetry(&home_for("gemini-cli"), cache);
     let mut dsh_logs = crate::history::history_paths("dsh", &home_for("dsh"));
     dsh_logs.sort_by_cached_key(|p| std::cmp::Reverse(fs::metadata(p).and_then(|m| m.modified()).ok()));
-    for path in dsh_logs.into_iter().take(30) {
-        if let Ok((summary,_)) = cache.summary(&path,"dsh",||crate::dsh_log::parse_detail(&path).map(|d|(d,Vec::new()))) {
-            all_sessions.push(summary);
-        }
-    }
+    all_sessions.extend(cache.scan_files("dsh", dsh_logs.into_iter().take(30), |p| {
+        crate::dsh_log::parse_detail(p).map(|d| (d, Vec::new()))
+    }).into_iter().map(|row| row.0));
     cache.entries.retain(|_, entry| entry.seen);
 
     // Guard against double-counting between Antigravity desktop / agy CLI and Gemini CLI
@@ -2085,6 +2086,41 @@ mod tests {
     }
 
     #[test]
+    fn parallel_summaries_preserve_order_and_only_parse_changed_files() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let root = std::env::temp_dir().join(format!("prism-summary-order-{}-{}", std::process::id(), now_ms()));
+        fs::create_dir_all(&root).unwrap();
+        let paths: Vec<_> = (0..10).map(|n| {
+            let path = root.join(format!("{n}.jsonl"));
+            let meta = serde_json::json!({"type":"session_meta","payload":{"id":n.to_string()}});
+            fs::write(&path, format!("{meta}\n{}", " ".repeat(10 * n))).unwrap();
+            path
+        }).collect();
+        let reads = AtomicUsize::new(0);
+        let mut cache = FileSummaryCache::default();
+        let scan = |cache: &mut FileSummaryCache| {
+            let items = cache.scan_files("codex", paths.clone(), |p| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                parse_codex_session_detail(p)
+            });
+            assert_eq!(items.len(), paths.len());
+            for (i, (s, _)) in items.iter().enumerate() {
+                assert_eq!(s.session_id, i.to_string());
+            }
+        };
+        scan(&mut cache);
+        cache.invalidate_provider("dsh");
+        scan(&mut cache);
+        assert_eq!(reads.load(Ordering::Relaxed), 10);
+        fs::write(&paths[2], r#"{"type":"session_meta","payload":{"id":"2","cwd":"new"}}"#).unwrap();
+        scan(&mut cache);
+        assert_eq!(reads.load(Ordering::Relaxed), 11);
+        cache.invalidate_provider("codex");
+        assert!(cache.entries.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn live_sqlite_reads_committed_wal_in_one_consistent_snapshot() {
         let dir = std::env::temp_dir().join(format!("prism-wal-test-{}-{}", std::process::id(), now_ms()));
         fs::create_dir_all(&dir).unwrap();
@@ -2114,6 +2150,30 @@ mod tests {
         assert_eq!(quotas[0].used_percent, Some(42.5));
         assert_eq!(quotas[0].provenance, MetricProvenance::Measured);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "read-only per-source timings on the local machine"]
+    fn profile_dashboard_sources() {
+        let mut cache = FileSummaryCache::default();
+        for stage in ["cold", "warm"] {
+            let mut mark = std::time::Instant::now();
+            let mut record = |name: &str, count: usize| {
+                println!("{stage} {name} ({count}): {:.1} ms", mark.elapsed().as_secs_f64() * 1000.0);
+                mark = std::time::Instant::now();
+            };
+            record("discovery", discover_harnesses(&HashMap::new()).len());
+            record("antigravity", scan_antigravity_telemetry(&default_home_for("antigravity"), &mut cache).len());
+            record("opencode", scan_opencode_telemetry(&default_home_for("opencode"), &cache.reference_prices).len());
+            record("claude", scan_claude_code_telemetry(&default_home_for("claude-code"), &mut cache, None).0.len());
+            record("codex", scan_codex_telemetry(&default_home_for("codex"), &mut cache).0.len());
+            record("gemini", scan_gemini_cli_telemetry(&default_home_for("gemini-cli"), &mut cache).len());
+            let mut paths = crate::history::history_paths("dsh", &default_home_for("dsh"));
+            paths.sort_by_cached_key(|p| std::cmp::Reverse(fs::metadata(p).and_then(|m| m.modified()).ok()));
+            record("dsh-list", paths.len());
+            cache.scan_files("dsh", paths.into_iter().take(30), |p| crate::dsh_log::parse_detail(p).map(|d| (d, Vec::new())));
+            record("dsh", 30);
+        }
     }
 
     #[test]

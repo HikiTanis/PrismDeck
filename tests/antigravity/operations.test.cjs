@@ -35,6 +35,61 @@ function fixture(t) {
   const run=(action,rest={})=>execute({provider:'antigravity',home,language:'en',action,...rest});
   return {home,project,dbFile,parent,child,other,run};
 }
+test('bulk export independently rechecks every selected native index with one final hub read',async t=>{
+  const {home,parent,child,other,dbFile}=fixture(t);
+  const backup=require('../../adapters/antigravity/packages.cjs').execute;
+  const ids=[parent,child,other], hub=path.join(home,'agyhub_summaries_proto.pb');
+  for(const id of ids) {
+    const db=new DatabaseSync(path.join(home,'conversations',id+'.db'));
+    try {
+      db.exec('CREATE TABLE trajectory_meta(cascade_id TEXT)');
+      db.prepare('INSERT INTO trajectory_meta VALUES(?)').run(id);
+    } finally {db.close();}
+  }
+  const run=()=>backup({action:'export',home,ids,staging:fs.mkdtempSync(path.join(suiteRoot,'export-'))});
+  const read=fs.readFileSync, copy=fs.copyFileSync;
+  let reads=0, changed=false;
+  try {
+    fs.readFileSync=function(file,...args) {
+      if(file===hub) reads++;
+      return read.call(this,file,...args);
+    };
+    const manifest=await run();
+    assert.equal(manifest.native_sessions.length,ids.length);
+    assert.equal(reads,ids.length+1);
+    fs.copyFileSync=function(source, destination,...args) {
+      copy.call(this, source, destination, ...args);
+      if (!changed && path.basename(source)===child+'.db') {
+        changed=true;
+        const db=new DatabaseSync(dbFile);
+        try {db.prepare('UPDATE conversation_summaries SET title=? WHERE conversation_id=?').run('changed',child);}
+        finally {db.close();}
+      }
+    };
+    await assert.rejects(run(),/changed during backup/);
+    assert.equal(changed,true);
+  } finally {fs.readFileSync=read;fs.copyFileSync=copy;}
+});
+test('scope includes conflicting parent edges from one catalog WAL snapshot and rechecks the selected index',t=>{
+  const {parent,child,other,dbFile,run}=fixture(t), db=new DatabaseSync(dbFile);
+  const copy=fs.copyFileSync;
+  let copies=0;
+  try {
+    db.exec('PRAGMA journal_mode=WAL');
+    db.prepare('UPDATE conversation_parents SET parent_id=? WHERE conversation_id=?').run(other,child);
+    fs.copyFileSync=function(source,...args) {
+      if(source===dbFile) copies++;
+      return copy.call(this,source,...args);
+    };
+    const ids=id=>new Set(run('planDelete',{ids:[id]}).sessions.map(s=>s.id));
+    assert.deepEqual(ids(parent),new Set([parent,child]));
+    assert.equal(copies,2);
+    assert.deepEqual(ids(other),new Set([other,child]));
+    assert.equal(copies,4);
+    db.prepare('UPDATE conversation_parents SET parent_id=? WHERE conversation_id=?').run(parent,child);
+    assert.deepEqual(ids(other),new Set([other]));
+  } finally {fs.copyFileSync=copy;db.close();}
+});
 test('Antigravity scoped trash restores exact rows, hub, artifacts and annotations; stale deletion fails',t=>{
   const {home,project,parent,child,other,run}=fixture(t), req={ids:[parent]};
   const before=captureIndex(home,[parent,child]),unrelated=captureIndex(home,[other]);

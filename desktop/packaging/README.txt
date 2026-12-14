@@ -1,5 +1,5 @@
 PrismDeck（棱镜台）· 原 AI Conversation Manager
-正式版 3.0.0 · Codex / Antigravity / DSH / OpenCode / Claude Code / Gemini CLI · Windows x64
+正式版 3.0.1 · Codex / Antigravity / DSH / OpenCode / Claude Code / Gemini CLI · Windows x64
 
 【免安装便携版】
 完整解压后运行 Start.cmd 或 conversation-manager-desktop.exe。
@@ -10,7 +10,11 @@ PrismDeck（棱镜台）· 原 AI Conversation Manager
 需要 Windows 10/11 x64、.NET Framework 4.8 与 WebView2。
 安装版可自动引导下载缺失的 WebView2；免安装版需本机已有 WebView2。
 
-【v3.0.0 核心亮点】
+【v3.0.1 更新】
+- 按来源刷新对话列表，长对话分段加载。Codex 列表会预热本地索引，批量删除共用一个后台进程。执行前仍独立核验原文件和子代理关系，删除后在后台复查受影响的来源。
+- 若删除中断，请核对原会话和回收站后再操作。
+
+【主要功能】
 - 全六源实时测速与液态玻璃界面：同时监测六大 AI Harness 实时输出速度（含 Antigravity 实测速度、OpenCode SSE 并发会话合并）；悬浮球与托盘浮窗智能互斥并支持原生平滑拖拽，提供 Windows 任务栏时钟旁停靠组件。
 - 新增 GPT-6.3 Astra 的 API 等效费用估算。内置 Agent Speed / CC Switch / models.dev 离线价格表，可自定义模型参考价。界面和 CSV 标明未定价请求。实际扣费以服务商账单为准。
 - 全六源统一对话金库与完整读写：默认按工作区路径跨软件聚合，支持跨来源勾选、按来源分包备份、可选「包含子代理后代」整树导出、逐来源删除预览与失败组单独重试。
@@ -18,7 +22,7 @@ PrismDeck（棱镜台）· 原 AI Conversation Manager
 - 本地 SQLite FTS5 全六源正文搜索（单条上限 200 万字符）与一键 Air-Gap 彻底离线模式。
 
 【升级与操作前提】
-- 从旧版升级后，请确认启动的是 PrismDeck 3.0.0。若旧快捷方式仍打开 2.x，可从开始菜单启动 PrismDeck 或手动运行安装包。请避免两个版本同时写入同一数据目录。
+- 从旧版升级后，请确认启动的是 PrismDeck 3.0.1。若旧快捷方式仍打开 2.x，可从开始菜单启动 PrismDeck 或手动运行安装包。请避免两个版本同时写入同一数据目录。
 - 执行任何备份、导入、归档、删除或恢复前，请先完全退出对应的 AI 客户端。
 - OpenCode 写入仅支持已初始化的 SQLite（opencode.db）；回收站记录暂存于同库 prismdeck_trash_v1 表，如需库外副本请导出 .opencodechat。
 - 在应用中选择「检查更新」可查看最新正式版。为了兼容旧版更新器，下载包沿用 AI-Conversation-Manager 文件名前缀，GitHub 将旧仓库地址重定向至 HikiTanis/PrismDeck。
@@ -33,7 +37,7 @@ https://github.com/HikiTanis/PrismDeck
 -------------------------------------------------------------------------------
 
 PrismDeck (formerly AI Conversation Manager)
-Stable Release 3.0.0 · Codex / Antigravity / DSH / OpenCode / Claude Code / Gemini CLI · Windows x64
+Stable Release 3.0.1 · Codex / Antigravity / DSH / OpenCode / Claude Code / Gemini CLI · Windows x64
 
 [Portable Build]
 Extract the entire folder and run Start.cmd or conversation-manager-desktop.exe.
@@ -44,7 +48,11 @@ Run Setup.exe for per-user bilingual installation (installs independently as Pri
 Requires Windows 10/11 x64, .NET Framework 4.8, and Microsoft Edge WebView2 Runtime.
 The installer can bootstrap missing WebView2; portable builds require WebView2 to be present.
 
-[What's New in v3.0.0]
+[What's New in v3.0.1]
+- Refresh one source at a time and load long conversations in pages. Codex lists warm a local index. Batch deletion shares one app server, independently verifies files and descendants, then rechecks affected sources in the background.
+- After an interruption, check the original sessions and trash before retrying.
+
+[Features]
 - Live 6-harness speed monitoring (including Antigravity local measured speed and concurrent OpenCode SSE merge), mutually exclusive Liquid Glass Floating Orb HUD and Tray Popover with smooth native dragging, plus a Windows taskbar clock-adjacent widget.
 - API-equivalent cost estimates now include GPT-6.3 Astra. You can edit the bundled reference rates from Agent Speed, CC Switch and models.dev. The UI and CSV exports flag requests with missing rates. See your provider’s invoice for actual charges.
 - Unified 6-harness Vault with workspace-based grouping, cross-source selection, per-source backups with optional descendant trees, per-source delete previews, and failed-group-only retry.
@@ -53,7 +61,7 @@ The installer can bootstrap missing WebView2; portable builds require WebView2 t
 
 [Important Notes]
 - Always exit the corresponding AI client before running backup, import, archive, delete, or restore operations.
-- After upgrading, check that PrismDeck 3.0.0 opens. If a shortcut still opens 2.x, use the PrismDeck Start menu entry or run the installer manually. Avoid writing to the same data directory from two versions at once.
+- After upgrading, check that PrismDeck 3.0.1 opens. If a shortcut still opens 2.x, use the PrismDeck Start menu entry or run the installer manually. Avoid writing to the same data directory from two versions at once.
 - Choose Check for updates to find the latest stable release. Downloads use the AI-Conversation-Manager filename prefix for older updaters. GitHub redirects the old repository URLs to HikiTanis/PrismDeck.
 - All backup packages, trash entries, preview caches, and FTS5 indexes are unencrypted. PrismDeck never reads browser cookies, OAuth tokens, or API keys.
 - Full bilingual docs & releases: https://github.com/HikiTanis/PrismDeck

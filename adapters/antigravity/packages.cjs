@@ -5,7 +5,7 @@ const crypto = require('node:crypto');
 const { list, resolveHome, readSummaryDatabase } = require('./backend.cjs');
 const { captureIndex, importSessions, snapshotSession, sessionPaths, ensureOffline, relations, descendants } = require('./operations.cjs');
 const { isContainedHistory, isContainedIndex } = require('./merge.cjs');
-const { checked, validateImportIndex, checkScopedHub, tables } = require('./index-store.cjs');
+const { checked, validateImportIndex, checkScopedHub, tables, readHub, nativeDb, hubFile, captureRows } = require('./index-store.cjs');
 const {physicalPath, containsPath} = require('./paths.cjs');
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
@@ -55,6 +55,24 @@ function canonical(value) {
   return value;
 }
 const signature = value => hash(JSON.stringify(canonical(value)));
+// Re-open the index AFTER copying. Share a fresh, stamp-checked SQLite snapshot
+// across verification, but retain only one session's potentially large FTS rows.
+function verifyExportIndexes(home, native) {
+  const hubStamp = () => {
+    const s = fs.lstatSync(checked(home,hubFile), {bigint:true,throwIfNoEntry:false});
+    return s && [s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs].join(':');
+  };
+  const before = hubStamp();
+  const hub = new Map(native.map(item => [item.id, []]));
+  for (const entry of readHub(home)) hub.get(entry.id)?.push(entry.raw.toString('base64'));
+  readSummaryDatabase(checked(home,nativeDb), db => {
+    for (const {id,indexHash} of native) {
+      const current = {tables:captureRows(db,[id]), hub:hub.get(id)};
+      if (hash(JSON.stringify(current)) !== indexHash) fail('Conversation changed during backup.');
+    }
+  });
+  if (before !== hubStamp()) fail('Conversation changed during backup.');
+}
 async function exportNative(r) {
   await ensureOffline(r.home);
   const catalog = list(r.home,r.language);
@@ -96,9 +114,9 @@ async function exportNative(r) {
   if (chosen.size || groups.size || !sessions.length) fail('Selected conversations or projects are missing.');
   await ensureOffline(r.home);
   for (const item of native) {
-    if (signature(inventory(r.home,item.id)) !== signature(item.files) ||
-        hash(JSON.stringify(await captureIndex(r.home,[item.id]))) !== item.indexHash) fail('Conversation changed during backup.');
+    if (signature(inventory(r.home,item.id)) !== signature(item.files)) fail('Conversation changed during backup.');
   }
+  verifyExportIndexes(r.home,native);
   if (r.projectIds?.length) {
     const current = list(r.home,r.language);
     const members = c => c.projects.filter(p => r.projectIds.includes(p.id))

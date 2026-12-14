@@ -417,21 +417,38 @@ internal static class TargetedThreadIndexer
 		return fullPath;
 	}
 
-	private static ThreadIndexMetadata ReadMetadata(string path, BundleDescriptor descriptor, bool identityOnly = false)
+	internal static StreamReader OpenHeaderReader(string path, Stream raw = null)
 	{
-		string text;
-		using (Stream stream = RolloutStorage.OpenRead(path))
-		{
-			using StreamReader streamReader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, 65536);
-			text = streamReader.ReadLine();
-		}
+		Stream stream = raw == null ? RolloutStorage.OpenRead(path) : RolloutStorage.Decode(raw, RolloutStorage.IsCompressed(path));
+		return new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, 16384);
+	}
+
+	internal static string ReadHeaderLine(string path, StreamReader reader)
+	{
+		string text = reader.ReadLine();
 		if (string.IsNullOrWhiteSpace(text))
 		{
 			throw new InvalidDataException("会话文件缺少 session_meta：" + path);
 		}
+		return text;
+	}
+
+	private static ThreadIndexMetadata ReadMetadata(string path, BundleDescriptor descriptor, bool identityOnly = false)
+	{
+		string line;
+		using (var reader = OpenHeaderReader(path)) line = ReadHeaderLine(path, reader);
+		return ParseMetadata(path, line, descriptor, identityOnly);
+	}
+
+	internal static ThreadIndexMetadata DeletionIdentity(string path, string text, Dictionary<string, object> verifiedPayload = null) =>
+		ParseMetadata(path, text, null, true, verifiedPayload);
+
+	private static ThreadIndexMetadata ParseMetadata(string path, string text, BundleDescriptor descriptor, bool identityOnly,
+		Dictionary<string, object> verifiedPayload = null)
+	{
 		JavaScriptSerializer javaScriptSerializer = JsonSerialization.NewSerializer();
 		object value;
-		Dictionary<string, object> dictionary = ((javaScriptSerializer.DeserializeObject(text) is Dictionary<string, object> dictionary2 && string.Equals(Value(dictionary2, "type"), "session_meta", StringComparison.Ordinal) && dictionary2.TryGetValue("payload", out value)) ? (value as Dictionary<string, object>) : null);
+		Dictionary<string, object> dictionary = verifiedPayload ?? ((javaScriptSerializer.DeserializeObject(text) is Dictionary<string, object> dictionary2 && string.Equals(Value(dictionary2, "type"), "session_meta", StringComparison.Ordinal) && dictionary2.TryGetValue("payload", out value)) ? (value as Dictionary<string, object>) : null);
 		if (dictionary == null)
 		{
 			throw new InvalidDataException("会话首行缺少 payload：" + path);
@@ -460,6 +477,25 @@ internal static class TargetedThreadIndexer
 		{
 			text4 = "subagent";
 		}
+		var threadIndexMetadata = new ThreadIndexMetadata { Id = text2 };
+		if (dictionary.TryGetValue("history_base", out var historyBase) && historyBase is Dictionary<string, object> reference)
+			threadIndexMetadata.HistoryBaseRolloutId = Value(reference, "thread_id");
+		threadIndexMetadata.HistoryMode = identityOnly ? Value(dictionary, "history_mode") : CodexHistoryMode.Normalize(Value(dictionary, "history_mode"), path);
+		string parentThreadId = Value(dictionary, "parent_thread_id");
+		if (string.IsNullOrWhiteSpace(parentThreadId))
+		{
+			parentThreadId = FindNestedString(value2, "parent_thread_id");
+		}
+		if (string.IsNullOrWhiteSpace(parentThreadId) && string.Equals(text4, "subagent", StringComparison.OrdinalIgnoreCase))
+		{
+			string legacyParentId = Value(dictionary, "session_id");
+			if (!string.Equals(legacyParentId, text2, StringComparison.OrdinalIgnoreCase))
+				parentThreadId = legacyParentId;
+		}
+		threadIndexMetadata.ParentThreadId = parentThreadId;
+		// The deletion graph needs only these four fields. Avoid file date
+		// queries, title cleanup and path conversions for unrelated rollouts.
+		if (descriptor == null && identityOnly) return threadIndexMetadata;
 		string text5 = identityOnly ? string.Empty : FindFirstUserMessage(path, javaScriptSerializer);
 		string text6 = ((!string.IsNullOrWhiteSpace(text5)) ? text5 : descriptor.FirstUserMessage);
 		string value3 = ((!string.IsNullOrWhiteSpace(descriptor.Preview)) ? descriptor.Preview : text6);
@@ -478,33 +514,14 @@ internal static class TargetedThreadIndexer
 		object value5;
 		Dictionary<string, object> dictionary3 = (dictionary.TryGetValue("git", out value5) ? (value5 as Dictionary<string, object>) : null);
 		string fullPath = Path.GetFullPath(path);
-		ThreadIndexMetadata threadIndexMetadata = new ThreadIndexMetadata();
-		threadIndexMetadata.Id = text2;
-		if (dictionary.TryGetValue("history_base", out var historyBase) && historyBase is Dictionary<string, object> reference)
-			threadIndexMetadata.HistoryBaseRolloutId = Value(reference, "thread_id");
 		threadIndexMetadata.RolloutPath = TextHelpers.ToCodexIndexPath(fullPath);
 		threadIndexMetadata.CreatedAtSeconds = EpochMilliseconds(dateTime) / 1000;
 		threadIndexMetadata.UpdatedAtSeconds = EpochMilliseconds(dateTime3) / 1000;
 		threadIndexMetadata.CreatedAtMilliseconds = EpochMilliseconds(dateTime);
 		threadIndexMetadata.UpdatedAtMilliseconds = EpochMilliseconds(dateTime3);
 		threadIndexMetadata.Source = text3;
-		threadIndexMetadata.HistoryMode = identityOnly ? Value(dictionary, "history_mode") : CodexHistoryMode.Normalize(Value(dictionary, "history_mode"), path);
 		if (!identityOnly) CodexHistoryMode.ValidateSessionFile(path, threadIndexMetadata.HistoryMode);
 		threadIndexMetadata.ThreadSource = (string.IsNullOrWhiteSpace(text4) ? null : text4);
-		string parentThreadId = Value(dictionary, "parent_thread_id");
-		if (string.IsNullOrWhiteSpace(parentThreadId))
-		{
-			parentThreadId = FindNestedString(value2, "parent_thread_id");
-		}
-		if (string.IsNullOrWhiteSpace(parentThreadId) && string.Equals(text4, "subagent", StringComparison.OrdinalIgnoreCase))
-		{
-			string legacyParentId = Value(dictionary, "session_id");
-			if (!string.Equals(legacyParentId, text2, StringComparison.OrdinalIgnoreCase))
-			{
-				parentThreadId = legacyParentId;
-			}
-		}
-		threadIndexMetadata.ParentThreadId = parentThreadId;
 		threadIndexMetadata.ModelProvider = Default(Value(dictionary, "model_provider"), "openai");
 		threadIndexMetadata.Cwd = TextHelpers.ToCodexIndexPath(Value(dictionary, "cwd"));
 		threadIndexMetadata.CliVersion = Value(dictionary, "cli_version");
@@ -529,6 +546,7 @@ internal static class TargetedThreadIndexer
 			string input;
 			while ((input = streamReader.ReadLine()) != null && num++ < 2000)
 			{
+				if (!ConversationReader.MayContainUserMessage(input)) continue;
 				Dictionary<string, object> dictionary;
 				try
 				{

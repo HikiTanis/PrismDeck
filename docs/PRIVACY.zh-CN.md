@@ -48,6 +48,8 @@ Codex 的包检查、备份、预检、`.jsonl.zst` 解码与导入均在内置 
 - `%LOCALAPPDATA%\io.github.hikitanis.aiconversationmanager\`：WebView 偏好设置及在线更新暂存/日志。
 - `%LOCALAPPDATA%\CodexConversationManager\PreviewCache-v1\`：未加密的桌面预览缓存（24 小时过期，约 512 MiB 清理上限；源文件变化或删除时失效）。
 - `%LOCALAPPDATA%\PrismDeck\`：
+  - `codex-session-index-v1.sqlite` 用于列表和删除范围预览，最多保留两个数据目录的索引。Windows DPAPI 保护会话 ID、父子关系、工作目录和文件头摘要等元数据，不保存消息正文、指令或标题。执行删除时独立读取原文件。退出 PrismDeck 后可移除此缓存，下次读取时自动重建。
+  - `codex-cli-v1-*.bin` 保存当前用户加密的 CLI 版本信息，最多 32 条，有效期 10 分钟。
   - 隐私设置及按需开启的本地 SQLite FTS5 全六源全文索引。
   - `usage-history.sqlite`：持久化每条响应的遥测元数据缓存（日志路径、会话 ID、时间戳、模型名、Token 数与衍生指标——**不含任何对话正文**）。关闭 PrismDeck 后删除该文件及其 `-wal`/`-shm` 侧车文件即可彻底清空。
   - `model-prices.sqlite`：用户在用量历史页录入的自定义模型参考价（与内置的 Agent Speed、CC Switch、`models.dev` 离线价格快照一起在本地匹配费用）。

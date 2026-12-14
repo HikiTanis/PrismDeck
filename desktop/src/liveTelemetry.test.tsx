@@ -14,6 +14,7 @@ import App from "./App";
 import { gateway } from "./gateway";
 import { OrbHudView } from "./OrbHudView";
 import { PopoverView } from "./PopoverView";
+import { UsageHistoryView } from "./UsageHistoryView";
 import {
   useLiveSeries,
   useLiveTelemetry,
@@ -185,6 +186,29 @@ test("widgets never start another summary while the previous read is pending or 
     vi.advanceTimersByTime(180_000);
   });
   expect(read).toHaveBeenCalledTimes(2);
+});
+
+test("native history view suspends polling and coalesces resumes during an in-flight read", async () => {
+  vi.useFakeTimers();
+  native.visible.mockResolvedValue(false);
+  const report = await demoGateway.getUsageHistory!("30d", "all");
+  const first = deferred<typeof report>();
+  const read = vi.fn().mockReturnValueOnce(first.promise).mockResolvedValue(report);
+  const api = { ...demoGateway, getUsageHistory: read };
+  render(<UsageHistoryView lang="zh" gateway={api} />);
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(read).not.toHaveBeenCalled();
+  await emit("prism://window-visible", true);
+  await emit("prism://window-visible", false);
+  await emit("prism://window-visible", true);
+  expect(read).toHaveBeenCalledTimes(1);
+  await act(async () => first.resolve(report));
+  expect(read).toHaveBeenCalledTimes(2);
+  await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+  expect(read).toHaveBeenCalledTimes(3);
+  await emit("prism://window-visible", false);
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+  expect(read).toHaveBeenCalledTimes(3);
 });
 
 test("unknown speeds leave a gap between measured chart segments", async () => {

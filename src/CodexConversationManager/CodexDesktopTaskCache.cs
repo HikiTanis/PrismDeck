@@ -29,7 +29,7 @@ internal static class CodexDesktopTaskCache
 
 	internal static string UserDataRootOverride { get; set; }
 
-	public static DesktopTaskCacheInvalidationResult InvalidateThreads(string codexHome, IEnumerable<string> threadIds)
+	public static DesktopTaskCacheInvalidationResult InvalidateThreads(string codexHome, IEnumerable<string> threadIds, CodexAppServerThreadDeletion.Batch owner = null)
 	{
 		DesktopTaskCacheInvalidationResult result = new DesktopTaskCacheInvalidationResult();
 		string[] ids = (threadIds ?? Enumerable.Empty<string>())
@@ -66,7 +66,7 @@ internal static class CodexDesktopTaskCache
 			{
 				continue;
 			}
-			CodexDesktopProjectRegistry.EnsureImportCanWrite(codexHome);
+			CodexDesktopProjectRegistry.EnsureImportCanWrite(codexHome, owner);
 			Directory.Delete(cacheDirectory, recursive: true);
 			if (Directory.Exists(cacheDirectory))
 			{

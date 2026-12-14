@@ -288,8 +288,8 @@ fn ensure_not_link(path: &Path) -> Result<(), String> {
 pub async fn install_update(app: tauri::AppHandle, expected_version: String) -> Result<(), String> {
     check_update_support(&app)?;
     if cfg!(debug_assertions) { return Err("Updates can only be installed by a packaged release build".into()); }
-    if super::OPERATING.swap(true, std::sync::atomic::Ordering::SeqCst) { return Err("Another operation is running. Wait for it to finish before updating.".into()); }
-    let guard = super::OperationGuard;
+    let guard = super::OperationGuard::reserve(None)
+        .map_err(|_| "Another operation is running. Wait for it to finish before updating.")?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
         let client = client()?;

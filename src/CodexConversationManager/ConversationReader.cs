@@ -10,7 +10,7 @@ namespace CodexConversationManager;
 
 internal static class ConversationReader
 {
-	public static ConversationReadResult Read(SessionInfo session)
+	public static ConversationReadResult Read(SessionInfo session, Action<ConversationMessage> streamMessage = null)
 	{
 		if (session == null)
 		{
@@ -28,13 +28,15 @@ internal static class ConversationReader
 		ConversationReadResult conversationReadResult2 = conversationReadResult;
 		JavaScriptSerializer javaScriptSerializer = JsonSerialization.NewSerializer();
 		var history = CodexRolloutHistory.Resolve(CodexCatalog.ResolveCodexHome(), text, session.ThreadId);
-		foreach (var entry in history.ReadLines())
+		bool found = false;
+		foreach (var entry in history.ReadLines(displayOnly: true))
 		{
 			Utf8LineRecord line = entry.Line;
 			if (string.IsNullOrWhiteSpace(line.Text))
 			{
 				continue;
 			}
+			ConversationMessage conversationMessage;
 			try
 			{
 				bool isUser;
@@ -44,21 +46,27 @@ internal static class ConversationReader
 				{
 					continue;
 				}
-				ConversationMessage conversationMessage = new ConversationMessage();
+				conversationMessage = new ConversationMessage();
 				conversationMessage.RoleLabel = (isUser ? UiLanguage.T("你") : "Codex");
 				conversationMessage.DisplayTime = displayTime;
 				conversationMessage.IsUser = isUser;
-				if (RolloutStorage.IsCompressed(entry.Path)) conversationMessage.Text = messageText;
+				if (streamMessage != null || RolloutStorage.IsCompressed(entry.Path)) conversationMessage.Text = messageText;
 				else conversationMessage.SetDeferredText(entry.Path, line.Offset, line.ByteLength);
-				conversationReadResult2.Messages.Add(conversationMessage);
 			}
 			catch
 			{
+				continue;
 			}
+			found = true;
+			// Cache writes must propagate errors. Only malformed input is skippable.
+			if (streamMessage != null) streamMessage(conversationMessage);
+			else conversationReadResult2.Messages.Add(conversationMessage);
 		}
-		if (conversationReadResult2.Messages.Count == 0)
+		if (!found)
 		{
-			conversationReadResult2.Messages.Add(Notice(UiLanguage.T("没有在该文件中找到可显示的用户或 Codex 文本消息。")));
+			var notice = Notice(UiLanguage.T("没有在该文件中找到可显示的用户或 Codex 文本消息。"));
+			if (streamMessage != null) streamMessage(notice);
+			else conversationReadResult2.Messages.Add(notice);
 		}
 		return conversationReadResult2;
 	}
@@ -101,11 +109,37 @@ internal static class ConversationReader
 		return UiLanguage.IsEnglish ? "Message content is no longer available." : "消息正文已不可用。";
 	}
 
+	// A negative match avoids deserializing arbitrary tool output. Escaped
+	// discriminators still take the full parser path.
+	internal static bool MayContainUserMessage(string line) =>
+		line.IndexOf("\"user\"", StringComparison.OrdinalIgnoreCase) >= 0 ||
+		line.IndexOf("\"user_message\"", StringComparison.OrdinalIgnoreCase) >= 0 ||
+		line.IndexOf("'user'", StringComparison.OrdinalIgnoreCase) >= 0 ||
+		line.IndexOf("'user_message'", StringComparison.OrdinalIgnoreCase) >= 0 ||
+		line.IndexOf("\\u", StringComparison.Ordinal) >= 0;
+
+	private static readonly byte[] MessageType = Encoding.ASCII.GetBytes("\"message\"");
+	private static readonly byte[] SingleQuotedMessage = Encoding.ASCII.GetBytes("'message'");
+	private static readonly byte[] UnicodeEscape = Encoding.ASCII.GetBytes("\\u");
+	private static readonly byte[] ResponseItem = Encoding.ASCII.GetBytes("response_item");
+
+	// Do not allocate a UTF-16 copy of large tool logs, images or metadata.
+	// Escaped strings must still be interpreted by the full JSON parser.
+	private static bool MayDisplay(byte[] buffer, int length)
+	{
+		var line = new ReadOnlySpan<byte>(buffer, 0, length);
+		return line.IndexOf(UnicodeEscape) >= 0 ||
+			((line.IndexOf(MessageType) >= 0 || line.IndexOf(SingleQuotedMessage) >= 0) && line.IndexOf(ResponseItem) >= 0);
+	}
+
 	private static bool TryReadDisplayMessage(JavaScriptSerializer serializer, string line, out bool isUser, out string displayTime, out string messageText)
 	{
 		isUser = false;
 		displayTime = string.Empty;
 		messageText = string.Empty;
+		if ((line.IndexOf("response_item", StringComparison.Ordinal) < 0 ||
+			(line.IndexOf("\"message\"", StringComparison.Ordinal) < 0 && line.IndexOf("'message'", StringComparison.Ordinal) < 0)) &&
+			line.IndexOf("\\u", StringComparison.Ordinal) < 0) return false;
 		if (!(serializer.DeserializeObject(line) is Dictionary<string, object> item) || GetString(item, "type") != "response_item")
 		{
 			return false;
@@ -136,7 +170,7 @@ internal static class ConversationReader
 		return true;
 	}
 
-	internal static IEnumerable<Utf8LineRecord> ReadUtf8Lines(Stream stream, bool strictUtf8 = false)
+	internal static IEnumerable<Utf8LineRecord> ReadUtf8Lines(Stream stream, bool strictUtf8 = false, bool displayOnly = false)
 	{
 		Encoding encoding = strictUtf8 ? new UTF8Encoding(false, true) : Encoding.UTF8;
 		byte[] readBuffer = new byte[65536];
@@ -164,7 +198,8 @@ internal static class ConversationReader
 						throw new InvalidDataException("Conversation line is too large to preview.");
 					}
 					int lineLength = (int)lineBuffer.Length;
-					yield return new Utf8LineRecord(lineOffset, lineLength, DecodeUtf8Line(lineBuffer.GetBuffer(), lineLength, encoding));
+					if (!displayOnly || MayDisplay(lineBuffer.GetBuffer(), lineLength))
+						yield return new Utf8LineRecord(lineOffset, lineLength, DecodeUtf8Line(lineBuffer.GetBuffer(), lineLength, encoding));
 					lineBuffer.SetLength(0L);
 					lineBuffer.Position = 0L;
 					lineOffset = blockOffset + index + 1L;
@@ -182,7 +217,8 @@ internal static class ConversationReader
 					throw new InvalidDataException("Conversation line is too large to preview.");
 				}
 				int lineLength = (int)lineBuffer.Length;
-				yield return new Utf8LineRecord(lineOffset, lineLength, DecodeUtf8Line(lineBuffer.GetBuffer(), lineLength, encoding), false);
+				if (!displayOnly || MayDisplay(lineBuffer.GetBuffer(), lineLength))
+					yield return new Utf8LineRecord(lineOffset, lineLength, DecodeUtf8Line(lineBuffer.GetBuffer(), lineLength, encoding), false);
 			}
 		}
 	}
@@ -233,6 +269,10 @@ internal static class ConversationReader
 			{
 				lines++;
 				characters += line.Length;
+				if (line.IndexOf("\\u", StringComparison.Ordinal) < 0 &&
+					(line.IndexOf("response_item", StringComparison.Ordinal) < 0 ||
+					 (line.IndexOf("\"message\"", StringComparison.Ordinal) < 0 && line.IndexOf("'message'", StringComparison.Ordinal) < 0))) continue;
+				if (!MayContainUserMessage(line)) continue;
 				if (!(serializer.DeserializeObject(line) is Dictionary<string, object> item) || GetString(item, "type") != "response_item")
 				{
 					continue;

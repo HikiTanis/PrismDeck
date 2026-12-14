@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -86,14 +87,18 @@ test("full navigation previews both sides and jumps directly to a distant page",
   expect(load.mock.calls.filter(([offset]) => offset === 0)).toHaveLength(0);
 });
 
-test("scrolling fetches nearby pages automatically and a changed snapshot is never mixed", async () => {
+test.each([
+  { revision: "snapshot-one", nextRevision: "changed", total: 120 },
+  { revision: undefined, nextRevision: undefined, total: 121 },
+])("scrolling refuses a changed snapshot (revision $revision, new count $total)", async ({ revision, nextRevision, total }) => {
   const load = vi.fn(async (offset: number) => ({
     ...page(offset),
-    revision: "changed",
+    revision: nextRevision,
+    total,
   }));
   render(
     <ConversationView
-      initial={page(0)}
+      initial={{ ...page(0), revision }}
       loadPage={load}
       provider="codex"
       lang="en"
@@ -108,4 +113,44 @@ test("scrolling fetches nearby pages automatically and a changed snapshot is nev
     "Conversation changed",
   );
   expect(screen.queryByText("message-40")).toBeNull();
+});
+
+test("rapid scrolling bounds page reads and fetches the latest viewport next", async () => {
+  const complete: (() => void)[] = [];
+  const load = vi.fn((offset: number) => new Promise<Preview>((resolve) => {
+    complete.push(() => resolve(page(offset)));
+  }));
+  render(<ConversationView initial={page(0)} loadPage={load} provider="codex" lang="en" />);
+  expect(load).not.toHaveBeenCalled();
+  const scroller = screen.getByRole("region", { name: "Conversation messages" });
+  for (const index of [26, 46, 66, 86, 106]) {
+    fireEvent.scroll(scroller, { target: { scrollTop: index * 240 } });
+  }
+  expect(load.mock.calls).toEqual([[20], [40]]);
+  await act(async () => complete[0]());
+  expect(load.mock.calls).toEqual([[20], [40], [100]]);
+  await act(async () => complete[2]());
+  expect(await screen.findByText("message-106")).toBeTruthy();
+  await act(async () => complete[1]());
+  expect(screen.getByText("message-106")).toBeTruthy();
+});
+
+test("a long transcript renders only visible question buttons and jumps by message index", async () => {
+  const rail = Array.from({ length: 1200 }, (_, i) => ({
+    index: 2 * i, number: i + 1, question: `Question ${i + 1}`, answer: "Summary",
+  }));
+  const load = vi.fn(async (offset: number) => ({
+    ...page(offset), total: 2400, messages: messages.slice(0, 20), navigation: [],
+  }));
+  render(<ConversationView initial={{...page(0), total: 2400, navigation: rail}}
+    loadPage={load} provider="codex" lang="en" />);
+  const nav = screen.getByRole("navigation");
+  expect(nav.querySelectorAll("button").length).toBeLessThan(50);
+  fireEvent.scroll(nav, { target: { scrollLeft: 6100 } });
+  const button = await screen.findByRole("button", { name: "Jump to user message 101" });
+  fireEvent.focus(button);
+  expect(screen.getByRole("tooltip").textContent).toContain("Question 101");
+  await act(async () => { fireEvent.click(button); });
+  expect(load).toHaveBeenCalledWith(200);
+  expect(nav.querySelectorAll("button").length).toBeLessThan(50);
 });
