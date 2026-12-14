@@ -79,6 +79,27 @@ function workspace(home) {
   }
   return { file, bytes, data };
 }
+// RFC 8878 sections 3.1.1.1 and 3.1.1.2. Locate a complete standard
+// frame inside the probe. Node 24 can also consume subsequent frames,
+// so passing a partial second frame to the decoder is unreliable.
+function firstFrameSize(bytes) {
+  if (bytes.length < 5 || bytes.readUInt32LE(0) !== 0xfd2fb528) return 0;
+  const flags = bytes[4], single = !!(flags & 32);
+  if (flags & 8) return 0;
+  let offset = 5 + (single ? 0 : 1) + [0, 1, 2, 4][flags & 3] +
+    [single ? 1 : 0, 2, 4, 8][flags >>> 6];
+  while (offset + 3 <= bytes.length) {
+    const block = bytes.readUIntLE(offset, 3), type = (block >>> 1) & 3;
+    if (type === 3) return 0;
+    offset += 3 + (type === 1 ? 1 : block >>> 3);
+    if (block & 1) {
+      if (flags & 4) offset += 4;
+      return offset <= bytes.length ? offset : 0;
+    }
+  }
+  return 0;
+}
+
 // Most DSH logs start with one small, independently compressed session frame.
 // Never trust a truncated frame: Node can return decoded bytes without an error.
 function probeHeader(file, compressed) {
@@ -88,9 +109,11 @@ function probeHeader(file, compressed) {
   finally { fs.closeSync(fd); }
   if (compressed) {
     let frame;
-    try { frame = zlib.zstdDecompressSync(bytes, { info: true, maxOutputLength: HEADER_PROBE * 8 }); }
+    const length = firstFrameSize(bytes);
+    if (!length) return;
+    try { frame = zlib.zstdDecompressSync(bytes.subarray(0, length), { info: true, maxOutputLength: HEADER_PROBE * 8 }); }
     catch { return; } // A partial frame needs the normal bounded decoder below.
-    if (!frame.engine.bytesWritten || frame.engine.bytesWritten >= bytes.length) return;
+    if (frame.engine.bytesWritten !== length) return;
     bytes = frame.buffer;
   }
   const end = bytes.indexOf(10);
