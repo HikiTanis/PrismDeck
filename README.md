@@ -1,5 +1,7 @@
 # PrismDeck（棱镜台）· 原 AI Conversation Manager
 
+本仓库当前版本采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE)。除第 2 条列明的 Anthropic 及相关主体外，其他使用者可按协议商用、修改和分发。再分发时须保留版权声明、许可声明及第 2 条限制。第三方组件和已发布版本适用各自随附的许可。
+
 > **PrismDeck `v3.0.1` 正式版** 支持在 Windows 上查看六个 AI 编程助手的实时速度、估算 API 等效费用，并按项目管理本机对话。
 
 PrismDeck 在本机统一聚合 **Codex、Google Antigravity、DeepSeek Harness (DSH)、OpenCode、Claude Code、Gemini CLI** 六大 AI 编程助手的实时输出速度、Token 用量与费用估算、订阅额度、全文搜索与安全备份/恢复工作流。所有数据留在本地，**不读取任何登录 Cookie、OAuth Token 或 API Key**，也支持一键彻底离线（Air-Gap）。

@@ -26,4 +26,4 @@ See [desktop/README.en.md](../desktop/README.en.md) ([中文](../desktop/README.
 - Do not commit `node_modules`, `engine/`, `target/`, `dist/`, `output/`, runtime caches, or release binaries. Distribute binaries through GitHub Releases.
 - Describe changed behavior and actual validation in the PR. Retain known compatibility limits unless supported by new evidence.
 
-Contributions are licensed under the repository's MIT license.
+By submitting a new contribution, you agree to license it under [MITNC-1.0 (MIT + NO CLAUDE)](../LICENSE). Preserve third-party license notices.

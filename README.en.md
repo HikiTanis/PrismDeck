@@ -1,5 +1,7 @@
 # PrismDeck (formerly AI Conversation Manager)
 
+The current source tree uses [MITNC-1.0 (MIT + NO CLAUDE)](LICENSE). Commercial use, modification and redistribution are permitted under its terms for everyone except Anthropic and the other parties defined in Section 2. Redistributors must retain the copyright notice, permission notice and Section 2 restrictions. Third-party components and earlier releases retain their respective licenses.
+
 > **PrismDeck `v3.0.1` for Windows** tracks live output speed, estimates API-equivalent costs and organizes local conversations by project across six AI coding tools.
 
 PrismDeck brings together **Codex, Google Antigravity, DeepSeek Harness (DSH), OpenCode, Claude Code, and Gemini CLI** in one local desktop workspace: real-time output speed, token & cost analytics, zero-credential quota tracking, full-text search, and safe backup/restore/trash workflows. Everything stays on your machine — PrismDeck **never reads browser cookies, OAuth tokens, or API keys**, and offers one-click **Air-Gap Offline Mode**.

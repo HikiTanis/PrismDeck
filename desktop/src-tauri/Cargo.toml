@@ -3,6 +3,7 @@ name = "conversation-manager-desktop"
 version = "3.0.1"
 description = "PrismDeck (formerly AI Conversation Manager) - Live AI Agent Cockpit and Local Conversation Vault"
 authors = ["HikiTanis"]
+license-file = "../../LICENSE"
 edition = "2021"
 
 [build-dependencies]

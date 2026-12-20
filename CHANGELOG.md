@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]（未发布）
+
+- PrismDeck 项目许可由 MIT 改为 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE)。第三方组件及此前发布的版本保留原许可。
+- PrismDeck now uses [MITNC-1.0 (MIT + NO CLAUDE)](LICENSE) in place of MIT. Third-party components and previous releases retain their original licenses.
+
 ## [3.0.1] - 2026-12-14（正式版 / Stable）
 
 - 按来源刷新对话列表，长对话分段加载。Codex 列表会预热本地索引，批量删除共用一个后台进程。执行前仍独立核验原文件和子代理关系，删除后在后台复查受影响的来源。[升级说明](docs/releases/v3.0.1.md)

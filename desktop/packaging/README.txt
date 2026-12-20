@@ -67,6 +67,6 @@ The installer can bootstrap missing WebView2; portable builds require WebView2 t
 - Full bilingual docs & releases: https://github.com/HikiTanis/PrismDeck
 
 Licenses:
-LICENSE.txt — application (MIT)
+LICENSE.txt — PrismDeck 软件许可 / Application license (MITNC-1.0, MIT + NO CLAUDE)
 engine/THIRD-PARTY-NOTICES.txt — engine, Rust, and pricing catalog notices
 engine/runtime/LICENSE-node.txt — Node.js and bundled components
