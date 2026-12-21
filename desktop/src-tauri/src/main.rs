@@ -1292,6 +1292,11 @@ async fn set_window_appearance(
 }
 
 #[tauri::command]
+async fn resize_widget(window: tauri::WebviewWindow, layout: String) -> Result<(), String> {
+    window_shell::resize_widget(&window, &layout).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn toggle_hud(app: tauri::AppHandle) -> Result<bool, String> {
     window_shell::toggle_orb_window(&app)
 }
@@ -1454,13 +1459,20 @@ impl LiveInputs {
         sample: telemetry::LiveSpeedState,
         from_sse: bool,
     ) -> telemetry::LiveSpeedState {
+        let now = sample.updated_at_ms;
         if from_sse {
             self.sse = sample;
         } else {
             self.local = Some(sample);
         }
-        let local = self.local.as_ref().filter(|s| s.active);
-        let sse = self.sse.active.then_some(&self.sse);
+        // Do not keep a stalled provider's last positive speed alive by
+        // stamping it with the other provider's newer heartbeat.
+        let fresh = |s: &telemetry::LiveSpeedState| {
+            s.active && (s.output_tok_per_sec.is_none()
+                || now.saturating_sub(s.updated_at_ms) < 4500)
+        };
+        let local = self.local.as_ref().filter(|s| fresh(s));
+        let sse = fresh(&self.sse).then_some(&self.sse);
 
         let mut current = match (local, sse) {
             (Some(loc), Some(s)) => {
@@ -1522,7 +1534,7 @@ impl LiveInputs {
                 merged.output_tok_per_sec = if combined_rate >= 0.05 {
                     Some((combined_rate * 10.0).round() / 10.0)
                 } else {
-                    loc.output_tok_per_sec.or(s.output_tok_per_sec)
+                    None
                 };
 
                 let loc_gen_adj = loc.generating_count.saturating_sub(overlapped_sessions);
@@ -1556,6 +1568,7 @@ impl LiveInputs {
                 }
                 out
             }
+            (None, None) if self.sse.active => telemetry::LiveSpeedState::default(),
             (None, None) => self.sse.clone(),
         };
         current.sse_url.clone_from(&self.sse.sse_url);
@@ -1752,6 +1765,7 @@ fn main() {
             search_conversations,
             set_window_appearance,
             set_frameless_titlebar,
+            resize_widget,
             toggle_hud,
             toggle_orb,
             toggle_popover,
@@ -1889,6 +1903,13 @@ mod tests {
         assert_eq!(merged.generating_count, 2);
         assert_eq!(merged.agent_rates.get("codex:c1"), Some(&60.0));
         assert_eq!(merged.agent_rates.get("opencode:oc1"), Some(&45.0));
+        let idle = inputs.update(telemetry::LiveSpeedState {
+            updated_at_ms: 15_000,
+            ..Default::default()
+        }, false);
+        assert!(!idle.active);
+        assert_eq!(idle.output_tok_per_sec, None);
+        assert!(idle.agent_rates.is_empty());
     }
 
     #[test]

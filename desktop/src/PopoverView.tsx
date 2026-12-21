@@ -1,9 +1,11 @@
 import { useImmediateWindowDrag } from "./useWindowDrag";
+import { useWidgetMenu } from "./widgetMenu";
 import { useCallback, useContext, useEffect, useMemo, useState } from "react";
 import {
   CurrentLive,
   LiveProvider,
   formatLiveRate,
+  formatWidgetRate,
   measuredRate,
   onNativeEvent,
   useWidgetAppearance,
@@ -88,14 +90,23 @@ export function buildAgentTreeRows(agents: AgentTreeItem[]): AgentDisplayRow[] {
 export function PopoverView({ customApi }: { customApi?: Gateway } = {}) {
   const api = customApi ?? (isTauri() ? gateway : demoGateway);
   useWidgetAppearance("popover-mode");
-  const snap = useWidgetSummary(api.getTelemetry);
+  const [pinned, setPinned] = useState(false);
+  function togglePin() {
+    const next = !pinned;
+    setPinned(next);
+    void api.setPopoverPinned?.(next)
+      .then((res) => setPinned(Boolean(res)))
+      .catch(() => setPinned(!next));
+  }
+  const { layout, menu, open } = useWidgetMenu("popover", api, { pinned, toggle: togglePin });
+  const full = layout === "full";
+  const snap = useWidgetSummary(full ? api.getTelemetry : undefined);
   const readToday = useCallback(
     async () => api.getUsageHistory?.("today", "all"),
     [api],
   );
-  const history = useWidgetSummary(readToday);
+  const history = useWidgetSummary(full ? readToday : undefined);
   const [expanded, setExpanded] = useState(false);
-  const [pinned, setPinned] = useState(false);
 
   useEffect(() => {
     let alive = true;
@@ -120,207 +131,224 @@ export function PopoverView({ customApi }: { customApi?: Gateway } = {}) {
   const drag = useImmediateWindowDrag();
   return (
     <LiveProvider api={api}>
-      <div className="popover-shell" {...drag}>
-        <div
-          className="pop-drag-bar"
-          data-drag-handle=""
-          title="按住拖动浮窗到任意位置"
-        >
-          <span className="pop-drag-grip" aria-hidden="true" />
-          <div className="pop-corner-actions">
+      {menu}
+      <div className={`popover-shell pop-layout-${layout} widget-glass`} onContextMenu={open}>
+        <div className="popover-content" {...drag}>
+          <div className="pop-drag-bar" data-drag-handle="" title="按住拖动 · 右键切换样式">
             <button
               type="button"
-              className={`hud-btn ${pinned ? "pinned" : ""}`}
-              aria-pressed={pinned}
-              aria-label={pinned ? "取消固定浮窗" : "图钉固定浮窗"}
-              title={
-                pinned
-                  ? "已固定浮窗（点击取消固定）"
-                  : "图钉固定浮窗（默认点击外部自动收起）"
-              }
-              onClick={() => {
-                const next = !pinned;
-                setPinned(next);
-                void api
-                  .setPopoverPinned?.(next)
-                  .then((res) => setPinned(Boolean(res)))
-                  .catch(() => {});
-              }}
+              className="hud-btn pop-style-button"
+              aria-haspopup="menu"
+              title="浮窗样式与快捷操作（右键）"
+              aria-label="浮窗样式与快捷操作"
+              onClick={open}
             >
-              <Icon name="pin" />
+              <Icon name="more" />
             </button>
-            <button
-              type="button"
-              className="hud-btn"
-              aria-label="打开主工作台"
-              title="打开主工作台"
-              onClick={() => void api.openPage?.("cockpit")}
-            >
-              <Icon name="external" />
-            </button>
-            <button
-              type="button"
-              className="hud-btn"
-              aria-label="收起浮窗"
-              title="收起"
-              onClick={() => void api.togglePopover?.()}
-            >
-              ✕
-            </button>
-          </div>
-        </div>
-        <PopoverHero api={api} />
-        <div data-no-drag>
-          <LiveSpeedChart api={api} compact title="实时" />
-        </div>
-
-        {/* Sources + Subscription Quotas */}
-        <div className="pop-section">
-          <div className="pop-sec-head">
-            <strong>来源</strong>
-          </div>
-          <div className="pop-sources num">
-            {(snap?.providerRollups || []).map((r) => {
-              const quota = snap?.subscriptionQuotas.find(
-                (q) => q.provider === r.provider && q.usedPercent != null,
-              );
-              return (
-                <div key={r.provider} className="pop-source-block">
-                  <div className="pop-source-row">
-                    <span className="row">
-                      <i
-                        className="dot"
-                        style={{
-                          backgroundColor:
-                            providerColors[r.provider as Provider] || "#6366f1",
-                        }}
-                      />
-                      <strong>
-                        {providerNames[r.provider as Provider] || r.provider}
-                      </strong>
-                    </span>
-                    <span className="muted">
-                      {formatTokens(r.outputTokens)} ·{" "}
-                      {r.apiEstimatedUsd !== null &&
-                      r.apiEstimatedUsd !== undefined
-                        ? `≈US${formatUsd(r.apiEstimatedUsd)}`
-                        : "本地"}
-                    </span>
-                  </div>
-                  {quota && quota.usedPercent != null && (
-                    <div className="pop-quota-mini">
-                      <span className="muted">{quota.windowLabel}</span>
-                      <div className="quota-bar" style={{ flex: 1 }}>
-                        <div
-                          className="quota-fill"
-                          style={{
-                            width: `${Math.min(100, quota.usedPercent ?? 0)}%`,
-                            backgroundColor:
-                              providerColors[r.provider as Provider] ||
-                              "#10b981",
-                          }}
-                        />
-                      </div>
-                      <strong>{Math.round(quota.usedPercent ?? 0)}%</strong>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Agent List with Real Parent -> Child Nesting (Flat when no parentId) */}
-        <div className="pop-section pop-agents-sec">
-          <div className="pop-sec-head">
-            <strong>Agent</strong>
-            <span className="pop-agent-cols muted">
-              <span>性能</span>
-              <span>tok/s</span>
-            </span>
-          </div>
-          <div className="pop-agent-list">
-            {shownRows.map(({ item: a, depth, attachedToParent }) => (
+            <span className="pop-drag-grip" aria-hidden="true" />
+            <div className="pop-corner-actions">
               <button
-                key={`${a.provider}:${a.sessionId}`}
                 type="button"
-                className={`pop-agent-row ${depth > 0 ? "pop-agent-child" : ""}`}
-                style={depth > 0 ? { paddingLeft: 8 + depth * 14 } : undefined}
-                onClick={() =>
-                  void api.focusSession?.(
-                    a.provider,
-                    a.sessionId,
-                    a.sessionPath,
-                  )
+                className={`hud-btn ${pinned ? "pinned" : ""}`}
+                aria-pressed={pinned}
+                aria-label={pinned ? "取消固定浮窗" : "图钉固定浮窗"}
+                title={
+                  pinned
+                    ? "已固定浮窗（点击取消固定）"
+                    : "图钉固定浮窗（默认点击外部自动收起）"
                 }
+                onClick={togglePin}
               >
-                <div className="pop-agent-name">
-                  <strong title={a.title}>
-                    {attachedToParent && (
-                      <span className="tree-branch" aria-hidden="true">
-                        └{" "}
-                      </span>
-                    )}
-                    {a.projectTitle || a.title}
-                  </strong>
-                  <small className="muted">
-                    {a.isSubagent ? "子 agent · " : ""}
-                    {providerNames[a.provider]}
-                    {a.model ? ` · ${a.model}` : ""}
-                  </small>
-                </div>
-                <span className="pop-effort-chip">
-                  <EffortSignalBars level={a.effort} />
-                  <span>{a.effort === "unrecorded" ? "—" : a.effort}</span>
-                </span>
-                <span className="pop-score num">{a.perfScore ?? "—"}</span>
-                <span className="pop-tps num muted">
-                  <AgentRate provider={a.provider} sessionId={a.sessionId} />
-                </span>
+                <Icon name="pin" />
               </button>
-            ))}
+              <button
+                type="button"
+                className="hud-btn"
+                aria-label="打开主工作台"
+                title="打开主工作台"
+                onClick={() => void api.openPage?.("cockpit")}
+              >
+                <Icon name="external" />
+              </button>
+              <button
+                type="button"
+                className="hud-btn"
+                aria-label="收起浮窗"
+                title="收起"
+                onClick={() => void api.togglePopover?.()}
+              >
+                ✕
+              </button>
+            </div>
           </div>
-          {treeRows.length > 7 && (
-            <button
-              type="button"
-              className="text-button pop-expand"
-              onClick={() => setExpanded((v) => !v)}
-            >
-              {expanded ? "收起 ∧" : `展开全部 (${treeRows.length}) ∨`}
-            </button>
+          {full ? <PopoverHero api={api} /> : <CompactSpeed />}
+          {layout !== "mini" && (
+            <div data-no-drag>
+              <LiveSpeedChart api={api} compact title="实时" />
+            </div>
           )}
-        </div>
 
-        {/* Bottom Today Summary + History Trigger */}
-        <div className="pop-footer num">
-          <div className="pop-sec-head">
-            <strong>今天</strong>
-            <button
-              type="button"
-              className="text-button pop-history-btn"
-              onClick={() => void api.openPage?.("history")}
-            >
-              <Icon name="gauge" />
-              <span>历史</span>
-            </button>
-          </div>
-          <div className="pop-today-grid">
-            <div>
-              <small className="muted">输出</small>
-              <strong>
-                {history ? formatTokens(history.todayOutputTokens) : "—"}
-              </strong>
-            </div>
-            <div>
-              <small className="muted">输入（含缓存）</small>
-              <strong>
-                {history ? formatTokens(history.todayInputTokens) : "—"}
-              </strong>
-            </div>
-          </div>
+          {full && (
+            <>
+              {/* Sources + Subscription Quotas */}
+              <div className="pop-section">
+                <div className="pop-sec-head">
+                  <strong>来源</strong>
+                </div>
+                <div className="pop-sources num">
+                  {(snap?.providerRollups || []).map((r) => {
+                    const quota = snap?.subscriptionQuotas.find(
+                      (q) => q.provider === r.provider && q.usedPercent != null,
+                    );
+                    return (
+                      <div key={r.provider} className="pop-source-block">
+                        <div className="pop-source-row">
+                          <span className="row">
+                            <i
+                              className="dot"
+                              style={{
+                                backgroundColor:
+                                  providerColors[r.provider as Provider] || "#6366f1",
+                              }}
+                            />
+                            <strong>
+                              {providerNames[r.provider as Provider] || r.provider}
+                            </strong>
+                          </span>
+                          <span className="muted">
+                            {formatTokens(r.outputTokens)} ·{" "}
+                            {r.apiEstimatedUsd !== null && r.apiEstimatedUsd !== undefined
+                              ? `≈US${formatUsd(r.apiEstimatedUsd)}`
+                              : "本地"}
+                          </span>
+                        </div>
+                        {quota && quota.usedPercent != null && (
+                          <div className="pop-quota-mini">
+                            <span className="muted">{quota.windowLabel}</span>
+                            <div className="quota-bar" style={{ flex: 1 }}>
+                              <div
+                                className="quota-fill"
+                                style={{
+                                  width: `${Math.min(100, quota.usedPercent ?? 0)}%`,
+                                  backgroundColor:
+                                    providerColors[r.provider as Provider] || "#10b981",
+                                }}
+                              />
+                            </div>
+                            <strong>{Math.round(quota.usedPercent ?? 0)}%</strong>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Agent List with Real Parent -> Child Nesting (Flat when no parentId) */}
+              <div className="pop-section pop-agents-sec">
+                <div className="pop-sec-head">
+                  <strong>Agent</strong>
+                  <span className="pop-agent-cols muted">
+                    <span>性能</span>
+                    <span>tok/s</span>
+                  </span>
+                </div>
+                <div className="pop-agent-list">
+                  {shownRows.map(({ item: a, depth, attachedToParent }) => (
+                    <button
+                      key={`${a.provider}:${a.sessionId}`}
+                      type="button"
+                      className={`pop-agent-row ${depth > 0 ? "pop-agent-child" : ""}`}
+                      style={depth > 0 ? { paddingLeft: 8 + depth * 14 } : undefined}
+                      onClick={() =>
+                        void api.focusSession?.(a.provider, a.sessionId, a.sessionPath)
+                      }
+                    >
+                      <div className="pop-agent-name">
+                        <strong title={a.title}>
+                          {attachedToParent && (
+                            <span className="tree-branch" aria-hidden="true">
+                              └{" "}
+                            </span>
+                          )}
+                          {a.projectTitle || a.title}
+                        </strong>
+                        <small className="muted">
+                          {a.isSubagent ? "子 agent · " : ""}
+                          {providerNames[a.provider]}
+                          {a.model ? ` · ${a.model}` : ""}
+                        </small>
+                      </div>
+                      <span className="pop-effort-chip">
+                        <EffortSignalBars level={a.effort} />
+                        <span>{a.effort === "unrecorded" ? "—" : a.effort}</span>
+                      </span>
+                      <span className="pop-score num">{a.perfScore ?? "—"}</span>
+                      <span className="pop-tps num muted">
+                        <AgentRate provider={a.provider} sessionId={a.sessionId} />
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                {treeRows.length > 7 && (
+                  <button
+                    type="button"
+                    className="text-button pop-expand"
+                    onClick={() => setExpanded((v) => !v)}
+                  >
+                    {expanded ? "收起 ∧" : `展开全部 (${treeRows.length}) ∨`}
+                  </button>
+                )}
+              </div>
+
+              {/* Bottom Today Summary + History Trigger */}
+              <div className="pop-footer num">
+                <div className="pop-sec-head">
+                  <strong>今天</strong>
+                  <button
+                    type="button"
+                    className="text-button pop-history-btn"
+                    onClick={() => void api.openPage?.("history")}
+                  >
+                    <Icon name="gauge" />
+                    <span>历史</span>
+                  </button>
+                </div>
+                <div className="pop-today-grid">
+                  <div>
+                    <small className="muted">输出</small>
+                    <strong>{history ? formatTokens(history.todayOutputTokens) : "—"}</strong>
+                  </div>
+                  <div>
+                    <small className="muted">输入（含缓存）</small>
+                    <strong>{history ? formatTokens(history.todayInputTokens) : "—"}</strong>
+                  </div>
+                </div>
+              </div>
+            </>
+          )}
         </div>
       </div>
     </LiveProvider>
+  );
+}
+
+function CompactSpeed() {
+  const live = useContext(CurrentLive);
+  const source = live?.active && live.provider;
+  const color = source && providerColors[source as Provider];
+  const label = source ? providerNames[source as Provider] || source : "空闲";
+  const status = live?.activeTool || (live?.active && (live.generatingCount ?? 0) > 1
+    ? `${live.generatingCount} 并发`
+    : provenanceLabel(live?.speedProvenance ?? "unavailable", "zh"));
+  return (
+    <div className="compact-speed num">
+      <div className="pop-big-speed"><strong>{formatWidgetRate(live) ?? "—"}</strong><span> tok/s</span></div>
+      <div className="compact-source">
+        <strong><i className="dot" style={{ backgroundColor: color || "var(--color-muted)" }} />{label}</strong>
+        <small title={status}>{status}</small>
+      </div>
+    </div>
   );
 }
 
@@ -373,7 +401,7 @@ function PopoverHero({ api: _api }: { api: Gateway }) {
 
       <div className="pop-hero-stat num">
         <div className="pop-big-speed">
-          <strong>{formatLiveRate(live) ?? "—"}</strong>
+          <strong>{formatWidgetRate(live) ?? "—"}</strong>
           <span> tok/s</span>
         </div>
         <div className="pop-status-text">

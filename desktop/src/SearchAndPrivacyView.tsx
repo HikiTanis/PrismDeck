@@ -521,17 +521,17 @@ export function SettingsAndPrivacyView({
 
         <div className="setting-row">
           <div>
-            <strong>{t("圆形液态玻璃悬浮球", "Floating Liquid Glass Orb")}</strong>
+            <strong>{t("桌面悬浮球", "Floating Orb")}</strong>
             <small className="muted">
               {t(
-                "启动时自动置顶悬浮于桌面，支持任意拖动；单击展开实时状态浮窗，双击进入工作台。",
-                "Always-on-top draggable glass speedometer orb; click for live popover.",
+                "悬浮球可拖动，单击展开实时浮窗，双击进入工作台。右键点击悬浮球或浮窗可切换样式。",
+                "Drag to move, click for live stats or double-click for the dashboard. Right-click the orb or popover to change its layout.",
               )}
             </small>
           </div>
           <Input
             type="checkbox"
-            aria-label={t("圆形液态玻璃悬浮球", "Floating Liquid Glass Orb")}
+            aria-label={t("桌面悬浮球", "Floating Orb")}
             checked={settings.orbEnabled ?? true}
             onChange={(e) =>
               void onSettingsChange({

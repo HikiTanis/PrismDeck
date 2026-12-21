@@ -3,12 +3,13 @@ import { isTauri } from "@tauri-apps/api/core";
 import { gateway } from "./gateway";
 import { demoGateway } from "./demo";
 import {
-  formatLiveRate,
+  formatWidgetRate,
   measuredRate,
   useLiveTelemetry,
   useWidgetAppearance,
 } from "./liveTelemetry";
-import { provenanceLabel } from "./types";
+import { provenanceLabel, providerNames, type Provider } from "./types";
+import { useWidgetMenu } from "./widgetMenu";
 
 function polar(cx: number, cy: number, r: number, deg: number) {
   const rad = (deg * Math.PI) / 180;
@@ -33,6 +34,7 @@ export function OrbHudView() {
   useWidgetAppearance("hud-mode");
   const live = useLiveTelemetry(api);
   const drag = useWindowDrag(() => void api.togglePopover?.());
+  const { layout, menu, open } = useWidgetMenu("orb", api);
   const speed = measuredRate(live);
   const active = Boolean(live?.active);
   const speedRatio = active && speed != null ? Math.min(1, Math.max(0, speed / 140)) : 0;
@@ -69,25 +71,48 @@ export function OrbHudView() {
             : "工具"
           : "运行中";
 
-  const formattedRate = formatLiveRate(live);
+  const formattedRate = formatWidgetRate(live);
   const compactNum = (formattedRate?.length ?? 0) >= 5;
+  const title = `单击展开实时浮窗 · 右键切换样式 · 按住拖动 · ${provenanceLabel(live?.speedProvenance ?? "unavailable", "zh")}`;
+  const source = active && live?.provider ? providerNames[live.provider as Provider] || live.provider : "PrismDeck";
 
   return (
-    <div className="orb-stage">
-      <div
+    <div className="orb-stage" onContextMenu={open}>
+      {menu}
+      {layout !== "dial" ? (
+        <div className={`orb-readout widget-glass orb-${layout} tone-${stateTone} num`} {...drag}
+          title={title} onDoubleClick={() => void api.openPage?.("cockpit")}>
+          <div className="orb-reading">
+            <strong className={compactNum ? "is-compact" : ""}>{formattedRate ?? "—"}</strong>
+            <small>tok/s</small>
+          </div>
+          {layout === "pill" ? (
+            <div className="orb-readout-info">
+              <strong>{source}</strong>
+              <small><i />{statusLabel}</small>
+            </div>
+          ) : (
+            <div className="orb-meter" aria-hidden="true">
+              {Array.from({ length: 10 }, (_, i) => (
+                <i key={i} className={i < Math.ceil(speedRatio * 10) ? "lit" : ""} />
+              ))}
+            </div>
+          )}
+        </div>
+      ) : <div
         className={`liquid-orb tone-${stateTone} ${active ? "active" : ""}`}
         {...drag}
-        title={`单击展开实时浮窗 · 双击打开主工作台 · 按住拖动 · ${provenanceLabel(live?.speedProvenance ?? "unavailable", "zh")}`}
+        title={title}
         onDoubleClick={() => void api.openPage?.("cockpit")}
       >
         <div className="orb-prism-rim" aria-hidden="true" />
         <svg className="orb-ticks" viewBox="0 0 100 100" aria-hidden="true">
           <defs>
             <linearGradient id="orbGrad" x1="8%" y1="92%" x2="92%" y2="8%">
-              <stop offset="0%" stopColor="#10b981" />
-              <stop offset="45%" stopColor="#06b6d4" />
-              <stop offset="78%" stopColor="#3b82f6" />
-              <stop offset="100%" stopColor="#8b5cf6" />
+              <stop offset="0%" stopColor="var(--widget-aqua)" />
+              <stop offset="45%" stopColor="#00c3d9" />
+              <stop offset="78%" stopColor="#0a9aff" />
+              <stop offset="100%" stopColor="var(--widget-blue)" />
             </linearGradient>
             <linearGradient id="orbToolGrad" x1="8%" y1="92%" x2="92%" y2="8%">
               <stop offset="0%" stopColor="#f59e0b" />
@@ -126,8 +151,8 @@ export function OrbHudView() {
                       : "url(#orbGrad)"
                     : "currentColor"
                 }
-                strokeOpacity={lit ? 0.96 : major ? 0.28 : 0.14}
-                strokeWidth={lit ? (major ? 1.9 : 1.45) : major ? 1.4 : 1.05}
+                strokeOpacity={lit ? 0.96 : 0.22}
+                strokeWidth={lit ? 2.15 : 1.5}
                 strokeLinecap="round"
               />
             );
@@ -140,7 +165,7 @@ export function OrbHudView() {
                 d={arcPath(50, 50, 39.5, startDeg, arcEndDeg)}
                 fill="none"
                 stroke={stateTone === "tool" ? "url(#orbToolGrad)" : "url(#orbGrad)"}
-                strokeWidth="2.6"
+                strokeWidth="1.95"
                 strokeLinecap="round"
                 opacity="0.92"
               />
@@ -149,8 +174,8 @@ export function OrbHudView() {
                 cy={tip.y}
                 r="2.4"
                 fill="#ffffff"
-                stroke={stateTone === "tool" ? "#f59e0b" : "#06b6d4"}
-                strokeWidth="1.2"
+                stroke={stateTone === "tool" ? "#f59e0b" : "var(--widget-blue)"}
+                strokeWidth="1.65"
               />
             </>
           )}
@@ -169,7 +194,7 @@ export function OrbHudView() {
             {statusLabel}
           </span>
         </div>
-      </div>
+      </div>}
     </div>
   );
 }

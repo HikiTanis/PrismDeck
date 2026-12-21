@@ -195,6 +195,8 @@ export function useWidgetSummary<T>(read: (() => Promise<T>) | undefined) {
   return value;
 }
 
+const LIVE_RATE_TIMEOUT_MS = 4500;
+
 export function useLiveTelemetry(api: Gateway) {
   const [sample, setSample] = useState<{
     api: Gateway;
@@ -205,26 +207,59 @@ export function useLiveTelemetry(api: Gateway) {
       let active = true;
       let revision = 0;
       setSample(null);
+      let lastPush = Date.now();
+      let lastRead = 0;
+      let pendingRead: number | undefined;
+      let current: LiveSpeedState | null = null;
+      const accept = (live: LiveSpeedState) => {
+        if (!active) return;
+        // Both local and SSE positive rates have a heartbeat (1s / 2s).
+        // A cached snapshot is not evidence of new tokens after suspend.
+        if (api !== demoGateway && live.active && (live.outputTokPerSec ?? 0) > 0 &&
+            Date.now() - live.updatedAtMs >= LIVE_RATE_TIMEOUT_MS) {
+          live = { ...live, active: false, outputTokPerSec: 0, speedProvenance: "unavailable",
+            generatingCount: 0, toolCount: 0, activeTool: null, agentRates: {}, note: "等待新的速度样本" };
+        }
+        if (current && !current.active && !live.active &&
+            current.updatedAtMs === live.updatedAtMs && current.note === live.note) return;
+        current = live;
+        setSample({ api, live });
+      };
+      function read() {
+        if (!api.getLiveState) return;
+        // Allow slow IPC to finish without superseding every response. A lost
+        // request must still be retryable after the desktop wakes up.
+        if (pendingRead !== undefined && Date.now() - lastRead < 10000) return;
+        lastRead = Date.now();
+        const request = ++revision;
+        pendingRead = request;
+        void api.getLiveState().then(live => {
+          if (active && revision === request) accept(live);
+        }).catch(() => {}).finally(() => {
+          if (pendingRead === request) pendingRead = undefined;
+        });
+      }
       const off = onNativeEvent<LiveSpeedState>(
         "prism://live-update",
         (live) => {
           revision++;
-          setSample({ api, live });
+          pendingRead = undefined;
+          lastPush = Date.now();
+          accept(live);
         },
-        () => {
-          const initialRevision = revision;
-          void api
-            .getLiveState?.()
-            .then((live) => {
-              if (active && revision === initialRevision)
-                setSample({ api, live });
-            })
-            .catch(() => {});
-        },
+        read,
         api !== demoGateway,
       );
+      // Only recover from a quiet event channel. Never query history or scan files.
+      const timer = isTauri() && api !== demoGateway ? window.setInterval(() => {
+        const now = Date.now();
+        if (current?.active && now - current.updatedAtMs >= LIVE_RATE_TIMEOUT_MS && (current.outputTokPerSec ?? 0) > 0)
+          accept(current);
+        if (now - lastPush >= 2500 && now - lastRead >= (current?.active ? 2000 : 5000)) read();
+      }, 500) : undefined;
       return () => {
         active = false;
+        window.clearInterval(timer);
         off();
       };
     });
@@ -265,6 +300,13 @@ export function formatLiveRate(live?: LiveSpeedState | null) {
   const rate = measuredRate(live);
   if (rate === null) return null;
   return (live?.speedProvenance === "estimated" ? "≈" : "") + rate.toFixed(1);
+}
+
+export function formatWidgetRate(live?: LiveSpeedState | null) {
+  const rate = formatLiveRate(live);
+  if (rate !== null || !live) return rate;
+  if (!live.active || (live.toolCount && !live.generatingCount)) return "0";
+  return null;
 }
 
 export function useLiveSeries(api: Gateway) {

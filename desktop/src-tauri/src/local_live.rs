@@ -20,6 +20,9 @@ const WINDOW_MS: i64 = 3_000;
 const RETENTION_MS: i64 = 30 * 60 * 1_000;
 const AGENT_RECENT_MS: i64 = 10 * 60 * 1_000;
 const PHASE_STALE_MS: i64 = 5 * 60 * 1_000;
+// Historic averages are only a short bridge between log records. A missed
+// completion must not keep contributing a constant estimated rate for minutes.
+const GENERATION_SILENCE_MS: i64 = 8_000;
 const MAX_RESPONSE_DURATION_MS: i64 = 15 * 60 * 1_000;
 const MIN_RESPONSE_DURATION_MS: i64 = 500;
 const ACTIVE_TICK: Duration = Duration::from_millis(200);
@@ -30,7 +33,7 @@ const OPENCODE_READ_INTERVAL: Duration = Duration::from_millis(300);
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LivePhase {
     Idle,
-    Generating { start_ms: i64 },
+    Generating { start_ms: i64, activity_ms: i64 },
     Tools { tool_name: Option<String> },
 }
 
@@ -114,9 +117,13 @@ impl Turn {
     }
 
     fn active_phase(&self, now: i64) -> bool {
-        !matches!(self.phase, LivePhase::Idle)
-            && self.last_line_ms > 0
-            && now.saturating_sub(self.last_line_ms) <= PHASE_STALE_MS
+        // Metadata and housekeeping lines must not renew an output estimate.
+        let (last, limit) = match self.phase {
+            LivePhase::Idle => return false,
+            LivePhase::Generating { activity_ms, .. } => (activity_ms, GENERATION_SILENCE_MS),
+            LivePhase::Tools { .. } => (self.last_line_ms, PHASE_STALE_MS),
+        };
+        last > 0 && (-1000..limit).contains(&now.saturating_sub(last))
     }
 
     fn record(&mut self, provider: &str, v: &Value) {
@@ -189,6 +196,7 @@ impl Turn {
             }
             self.phase = LivePhase::Generating {
                 start_ms: self.start.unwrap_or(at),
+                activity_ms: at,
             };
             return;
         }
@@ -230,6 +238,7 @@ impl Turn {
             self.streaming = true;
             self.phase = LivePhase::Generating {
                 start_ms: self.start.unwrap_or(item_start),
+                activity_ms: at,
             };
             return;
         }
@@ -248,6 +257,7 @@ impl Turn {
                 }
                 self.phase = LivePhase::Generating {
                     start_ms: self.start.unwrap_or(at),
+                    activity_ms: at,
                 };
                 return;
             }
@@ -266,6 +276,7 @@ impl Turn {
                 self.streaming = true;
                 self.phase = LivePhase::Generating {
                     start_ms: self.start.unwrap_or(at),
+                    activity_ms: at,
                 };
                 return;
             }
@@ -320,7 +331,7 @@ impl Turn {
     fn record_claude(&mut self, v: &Value, kind: &str, at: i64) {
         if kind == "api-request" {
             self.start = Some(at);
-            self.phase = LivePhase::Generating { start_ms: at };
+            self.phase = LivePhase::Generating { start_ms: at, activity_ms: at };
             return;
         }
         if kind == "user" {
@@ -341,6 +352,7 @@ impl Turn {
                 self.start = Some(self.start.unwrap_or(at));
                 self.phase = LivePhase::Generating {
                     start_ms: self.start.unwrap_or(at),
+                    activity_ms: at,
                 };
             }
             return;
@@ -404,6 +416,7 @@ impl Turn {
                 None if tool_name.is_some() => LivePhase::Tools { tool_name },
                 None | Some("pause_turn") => LivePhase::Generating {
                     start_ms: start_opt.unwrap_or(at),
+                    activity_ms: at,
                 },
                 Some(_) => LivePhase::Idle,
             };
@@ -414,7 +427,7 @@ impl Turn {
         match kind {
             "step/start" | "user/message" | "tool/result" => {
                 self.start = Some(at);
-                self.phase = LivePhase::Generating { start_ms: at };
+                self.phase = LivePhase::Generating { start_ms: at, activity_ms: at };
             }
             "turn/end" => {
                 self.start = None;
@@ -467,7 +480,7 @@ impl Turn {
     fn record_antigravity(&mut self, v: &Value, kind: &str, at: i64) {
         if matches!(kind, "USER_INPUT" | "SYSTEM_MESSAGE" | "GENERIC") {
             self.start = Some(at);
-            self.phase = LivePhase::Generating { start_ms: at };
+            self.phase = LivePhase::Generating { start_ms: at, activity_ms: at };
             return;
         }
         if kind == "PLANNER_RESPONSE" {
@@ -498,7 +511,7 @@ impl Turn {
     fn record_gemini(&mut self, v: &Value, kind: &str, at: i64) {
         if kind == "user" {
             self.start = Some(at);
-            self.phase = LivePhase::Generating { start_ms: at };
+            self.phase = LivePhase::Generating { start_ms: at, activity_ms: at };
             return;
         }
         if kind == "gemini" {
@@ -589,6 +602,7 @@ impl Cursor {
             self.turn.phase = match db_state.phase {
                 AntigravityPhase::Generating(start) => LivePhase::Generating {
                     start_ms: start.unwrap_or(db_state.last_line_ms),
+                    activity_ms: db_state.last_line_ms,
                 },
                 AntigravityPhase::Tools => LivePhase::Tools { tool_name: None },
                 AntigravityPhase::Idle => LivePhase::Idle,
@@ -793,7 +807,7 @@ fn evaluate_live_snapshot(agents: &[(&str, &Turn)], now: i64) -> Option<LiveSpee
 
         if turn.active_phase(now) {
             match &turn.phase {
-                LivePhase::Generating { start_ms } => {
+                LivePhase::Generating { start_ms, .. } => {
                     generating_count += 1;
                     is_active_agent = true;
                     let est_start = (*start_ms).max(latest_end_ms);
@@ -1317,7 +1331,7 @@ fn read_opencode_live_turns(db: &Path, now: i64) -> Vec<Turn> {
                 .unwrap_or_default();
             if at > 0 && now.saturating_sub(at) <= PHASE_STALE_MS {
                 turn.last_line_ms = turn.last_line_ms.max(at);
-                turn.phase = LivePhase::Generating { start_ms: start };
+                turn.phase = LivePhase::Generating { start_ms: start, activity_ms: at };
                 if chars > 0 && at > start && now.saturating_sub(at) <= 4_000 {
                     let est_tokens = (chars as u64 / 4).max(1);
                     turn.upsert_response(TimedResponse {
@@ -1488,9 +1502,16 @@ mod tests {
         assert_eq!(s2.speed_provenance, MetricProvenance::Estimated);
         assert_eq!(s2.generating_count, 1);
 
+        // Missing finish event: expire even though the previous response is
+        // still available for estimating the next step.
+        record(&mut t, 23_000, "turn_context", json!({}));
+        assert!(evaluate_live_snapshot(&[("codex", &t)], 16_000 + GENERATION_SILENCE_MS).is_none());
+        record(&mut t, 25_000, "response_item", json!({"type": "reasoning"}));
+        assert!(evaluate_live_snapshot(&[("codex", &t)], 25_100).is_some());
+
         // Task complete clears active phase; decays cleanly to idle after 3s window passes
-        record(&mut t, 20_000, "event_msg", json!({"type": "task_complete"}));
-        assert!(evaluate_live_snapshot(&[("codex", &t)], 23_500).is_none());
+        record(&mut t, 26_000, "event_msg", json!({"type": "task_complete"}));
+        assert!(evaluate_live_snapshot(&[("codex", &t)], 26_001).is_none());
     }
 
     #[test]

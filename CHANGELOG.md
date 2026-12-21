@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.0.4] - 2026-12-21（正式版 / Stable）
+
+- 右键悬浮球或浮窗即可切换样式，两个组件分别记住上次选择。完整浮窗的底色更实，其他小组件更透亮。修复速度读数偶尔停住、停止输出后仍显示旧速度的问题，减少 Windows 任务栏右侧读数被遮挡的情况。 [发布说明](docs/releases/v3.0.4.md)
+- Right-click the floating orb or popover to switch layouts. Each remembers your choice. The full panel has a denser background for easier reading, while smaller widgets let more light through. Speed readings recover from missed updates and clear stale values after output stops. The Windows taskbar widget leaves more room for the notification area. [Release notes](docs/releases/v3.0.4.md)
+
 ## [3.0.3] - 2026-12-21（正式版 / Stable）
 
 - 新增 Gemini Helium（氦）、DeepSeek V4.1 Flash 1214、Qwen4 Max、GLM-5.4、MiniMax M4 和 M4 Highspeed 计价。更新 OpenCode 等供应商线路，保留已下线模型的历史参考价。按请求时间区分 Gemini 缓存写入价格，按明确记录的缓存期限计算 GPT-6.2 Sol、6.1 Terra 和 6 Luna 的 12 小时写入费用。

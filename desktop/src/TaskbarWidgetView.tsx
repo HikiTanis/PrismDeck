@@ -4,7 +4,8 @@ import { gateway } from "./gateway";
 import { demoGateway } from "./demo";
 import { formatTokens, provenanceLabel } from "./types";
 import {
-  formatLiveRate,
+  formatWidgetRate,
+  measuredRate,
   useLiveTelemetry,
   useWidgetAppearance,
   useWidgetSummary,
@@ -24,20 +25,22 @@ export function TaskbarWidgetView() {
     [api],
   );
   const todayOut = useWidgetSummary(readToday);
-  const speed = formatLiveRate(live);
+  const speed = formatWidgetRate(live);
   const active = Boolean(live?.active);
+  const streaming = (measuredRate(live) ?? 0) > 0;
+  const compact = (speed?.length ?? 0) >= 6;
 
   return (
     <div className="taskbar-stage">
       <button
         type="button"
-        className={`taskbar-pill num ${active ? "active" : ""}`}
+        className={`taskbar-pill widget-glass num ${active ? "active" : ""} ${compact ? "is-compact" : ""}`}
         title={`点击展开实时状态浮窗 · 双击打开主工作台 · ${provenanceLabel(live?.speedProvenance ?? "unavailable", "zh")}`}
         onClick={() => void api.togglePopover?.()}
         onDoubleClick={() => void api.openPage?.("cockpit")}
       >
         <span
-          className={`tb-eq ${active ? "streaming" : ""}`}
+          className={`tb-eq ${streaming ? "streaming" : ""}`}
           aria-hidden="true"
         >
           <i />

@@ -13,6 +13,7 @@ import { demoGateway } from "./demo";
 import App from "./App";
 import { gateway } from "./gateway";
 import { OrbHudView } from "./OrbHudView";
+import { TaskbarWidgetView } from "./TaskbarWidgetView";
 import { PopoverView } from "./PopoverView";
 import { UsageHistoryView } from "./UsageHistoryView";
 import {
@@ -31,8 +32,18 @@ import type {
 const native = vi.hoisted(() => ({
   handlers: new Map<string, (event: { payload: unknown }) => void>(),
   visible: vi.fn(async () => true),
+  invoke: vi.fn(async () => {}),
+  popup: vi.fn(async () => {}),
+  actions: new Map<string, () => void>(),
 }));
-vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true }));
+vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke: native.invoke }));
+vi.mock("@tauri-apps/api/menu", () => ({
+  CheckMenuItem: { new: async (option: object) => ({ ...option, setChecked: vi.fn(), close: vi.fn() }) },
+  Menu: { new: async ({items}: {items: {text?: string; action?: () => void}[]}) => {
+    for (const item of items) if (item.text && item.action) native.actions.set(item.text, item.action);
+    return { popup: native.popup, close: vi.fn() };
+  } },
+}));
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({ isVisible: native.visible }),
 }));
@@ -52,7 +63,7 @@ const sample = (rate: number | null): LiveSpeedState => ({
   active: true,
   provider: "opencode",
   outputTokPerSec: rate,
-  updatedAtMs: 123,
+  updatedAtMs: Date.now(),
   speedProvenance: rate === null ? "unavailable" : "estimated",
   ttftProvenance: "unavailable",
   sseConnected: true,
@@ -88,6 +99,11 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   native.handlers.clear();
+  native.actions.clear();
+  native.invoke.mockClear();
+  native.popup.mockClear();
+  localStorage.removeItem("prism.layout.orb");
+  localStorage.removeItem("prism.layout.popover");
   native.visible.mockReset().mockResolvedValue(true);
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -139,6 +155,115 @@ test("a hidden native orb does no reads and shows a dash until an observed rate 
   await emit("prism://live-update", sample(77));
   expect(screen.getByText("≈9.5")).toBeTruthy();
   expect(aggregate).not.toHaveBeenCalled();
+});
+
+test("visible orb recovers a lost idle event, discards stale snapshots and resumes after a new push", async () => {
+  vi.useFakeTimers();
+  const old = sample(32);
+  const read = vi.spyOn(gateway, "getLiveState").mockResolvedValue(old);
+  const { container } = render(<OrbHudView />);
+  const speed = () => container.querySelector(".orb-num")?.textContent;
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(speed()).toBe("≈32.0");
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(read.mock.calls.length).toBeGreaterThan(1);
+  expect(speed()).toBe("0");
+  await emit("prism://live-update", sample(12));
+  expect(speed()).toBe("≈12.0");
+  read.mockResolvedValue({ ...sample(null), active: false });
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
+  expect(speed()).toBe("0");
+  await emit("prism://window-visible", false);
+  read.mockClear();
+  await act(async () => { await vi.advanceTimersByTimeAsync(20000); });
+  expect(read).not.toHaveBeenCalled();
+});
+
+test("taskbar keeps today's output while a long estimate expires and tools run without tokens", async () => {
+  vi.useFakeTimers();
+  const old = sample(128.6);
+  vi.spyOn(gateway, "getLiveState").mockResolvedValue(old);
+  const history = await demoGateway.getUsageHistory!("today", "all");
+  const read = vi.spyOn(gateway, "getUsageHistory").mockResolvedValue({
+    ...history,
+    todayOutputTokens: 420000,
+  });
+  const { container } = render(<TaskbarWidgetView />);
+  const speed = () => container.querySelector(".tb-speed strong")?.textContent;
+  const bars = () => container.querySelector(".tb-eq.streaming");
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(speed()).toBe("≈128.6");
+  expect(container.querySelector(".taskbar-pill.widget-glass.is-compact")).toBeTruthy();
+  expect(bars()).toBeTruthy();
+  await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+  expect(speed()).toBe("0");
+  expect(container.querySelector(".taskbar-pill.widget-glass:not(.active)")).toBeTruthy();
+  expect(bars()).toBeNull();
+  await emit("prism://live-update", { ...sample(null), toolCount: 1, generatingCount: 0 });
+  expect(speed()).toBe("0");
+  expect(bars()).toBeNull();
+  await emit("prism://live-update", { ...sample(64.2), speedProvenance: "measured" });
+  expect(speed()).toBe("64.2");
+  expect(bars()).toBeTruthy();
+  expect(container.querySelector(".taskbar-pill.is-compact")).toBeNull();
+  expect(screen.getByText("420.0K")).toBeTruthy();
+  expect(read).toHaveBeenCalledOnce();
+});
+
+test("slow recovery reads finish without piling up or replacing a newer push", async () => {
+  vi.useFakeTimers();
+  const first = deferred<LiveSpeedState>();
+  const second = deferred<LiveSpeedState>();
+  const read = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  const api = { ...demoGateway, getLiveState: read };
+  const { result } = renderHook(() => useLiveTelemetry(api));
+  await act(async () => { await vi.advanceTimersByTimeAsync(6500); });
+  expect(read).toHaveBeenCalledOnce();
+  await act(async () => first.resolve(sample(15)));
+  expect(result.current?.outputTokPerSec).toBe(15);
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+  expect(read).toHaveBeenCalledTimes(2);
+  await emit("prism://live-update", sample(20));
+  await act(async () => second.resolve(sample(3)));
+  expect(result.current?.outputTokPerSec).toBe(20);
+});
+
+test("native widget menu changes and remembers the orb layout without a left click", async () => {
+  const toggle = vi.spyOn(gateway, "togglePopover").mockResolvedValue(true);
+  vi.spyOn(gateway, "getLiveState").mockResolvedValue(sample(12));
+  const view = render(<OrbHudView />);
+  fireEvent.contextMenu(view.container.querySelector(".liquid-orb")!);
+  await waitFor(() => expect(native.popup).toHaveBeenCalledOnce());
+  act(() => native.actions.get("数字方块")!());
+  expect(view.container.querySelector(".orb-tile.widget-glass")).toBeTruthy();
+  act(() => native.actions.get("横向胶囊")!());
+  expect(view.container.querySelector(".orb-pill.widget-glass")).toBeTruthy();
+  expect(native.invoke).toHaveBeenCalledWith("resize_widget", { layout: "pill" });
+  expect(toggle).not.toHaveBeenCalled();
+  view.unmount();
+  expect(render(<OrbHudView />).container.querySelector(".orb-pill")).toBeTruthy();
+});
+
+test("mini popover skips heavy summaries and exposes pin, navigation and layout actions", async () => {
+  localStorage.setItem("prism.layout.popover", "mini");
+  const api = { ...demoGateway, getTelemetry: vi.fn(demoGateway.getTelemetry!),
+    getUsageHistory: vi.fn(demoGateway.getUsageHistory!), openPage: vi.fn(async () => {}),
+    setPopoverPinned: vi.fn(async (pin: boolean) => pin) };
+  const {container} = render(<PopoverView customApi={api} />);
+  expect(container.querySelector(".pop-layout-mini.widget-glass")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", {name: "浮窗样式与快捷操作"}));
+  await waitFor(() => expect(native.popup).toHaveBeenCalledOnce());
+  expect(api.getUsageHistory).not.toHaveBeenCalled();
+  expect(api.getTelemetry).not.toHaveBeenCalled();
+  await act(async () => native.actions.get("固定浮窗")!());
+  expect(api.setPopoverPinned).toHaveBeenCalledWith(true);
+  await act(async () => native.actions.get("用量历史")!());
+  expect(api.openPage).toHaveBeenCalledWith("history");
+  await act(async () => native.actions.get("实时曲线")!());
+  expect(container.querySelector(".pop-layout-trend.widget-glass .pop-chart-wrap")).toBeTruthy();
+  await act(async () => native.actions.get("完整面板")!());
+  expect(container.querySelector(".pop-layout-full.widget-glass .popover-content .pop-hero")).toBeTruthy();
+  expect(api.getUsageHistory).toHaveBeenCalledOnce();
 });
 
 test("history restoration keeps concurrent ticks and rejects stale history after a privacy clear", async () => {

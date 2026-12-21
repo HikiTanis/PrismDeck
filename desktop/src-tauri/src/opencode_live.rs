@@ -289,6 +289,11 @@ impl Tracker {
         let mut primary: Option<(&String, &Step, Option<f64>)> = None;
 
         for (id, s) in &self.steps {
+            // Retain the step for a later delta, but don't keep reporting
+            // generation when a stream went quiet without a finish event.
+            if s.tool.is_none() && s.last_delta.is_some_and(|t| now.duration_since(t) >= WINDOW) {
+                continue;
+            }
             let r = s.rate(now);
             if s.tool.is_some() {
                 tool_count += 1;
@@ -588,10 +593,9 @@ mod tests {
         let restored = tracker.snapshot("test", true, t + Duration::from_millis(700));
         assert_eq!(restored.session_id.as_deref(), Some("a"));
         assert_eq!(restored.speed_provenance, MetricProvenance::Estimated);
-        assert!(tracker
-            .snapshot("test", true, t + Duration::from_secs(5))
-            .output_tok_per_sec
-            .is_none());
+        let silent = tracker.snapshot("test", true, t + Duration::from_secs(5));
+        assert!(silent.output_tok_per_sec.is_none());
+        assert!(!silent.active);
         tracker.event(
             br#"{"type":"session.idle","properties":{"sessionID":"a"}}"#,
             t + Duration::from_secs(6),

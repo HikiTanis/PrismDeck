@@ -187,10 +187,39 @@ pub struct FocusSessionPayload {
     pub session_path: Option<String>,
 }
 
+// All popover layouts share the same CSS glass. Keep Windows from adding a
+// second acrylic layer when switching layouts or changing the theme.
+#[cfg(any(windows, test))]
+fn material_mode<'a>(label: &str, mode: &'a str) -> &'a str {
+    match (label, mode) {
+        ("popover", "liquid") => "transparent",
+        _ => mode,
+    }
+}
+
+fn sync_popover_material(window: &WebviewWindow) {
+    let (mode, dark) = APPLIED_MATERIAL
+        .get()
+        .and_then(|cache| cache.lock().ok()?.get("main").cloned())
+        .unwrap_or_else(|| ("liquid".to_owned(), None));
+    apply_window_material(window, &mode, dark);
+}
+
+#[test]
+fn all_liquid_popovers_bypass_windows_acrylic_without_changing_main() {
+    assert_eq!(material_mode("popover", "liquid"), "transparent");
+    assert_eq!(material_mode("main", "liquid"), "liquid");
+    for mode in ["pure", "balanced"] {
+        assert_eq!(material_mode("popover", mode), mode);
+    }
+}
+
 /// Applies true translucent iOS/macOS 26 Liquid Glass (macOS) or Win11 hardware-accelerated
 /// translucent Acrylic (`DWMSBT_TRANSIENTWINDOW`) so wallpaper & behind windows visibly refract through.
 /// Skips redundant clear/rebuild when the exact same `(mode, dark)` is already active on that window.
 pub fn apply_window_material(window: &WebviewWindow, mode: &str, dark: Option<bool>) {
+    #[cfg(windows)]
+    let mode = material_mode(window.label(), mode);
     let key = (mode.to_string(), dark);
     let cache = APPLIED_MATERIAL.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut guard) = cache.lock() {
@@ -279,7 +308,7 @@ pub fn setup_tray(app: &AppHandle) -> Result<(), String> {
     let open_history = MenuItemBuilder::with_id("open_history", "打开用量历史")
         .build(app)
         .map_err(|e| e.to_string())?;
-    let toggle_orb = MenuItemBuilder::with_id("toggle_orb", "显示 / 隐藏圆形悬浮球")
+    let toggle_orb = MenuItemBuilder::with_id("toggle_orb", "显示 / 隐藏悬浮球")
         .build(app)
         .map_err(|e| e.to_string())?;
     let toggle_taskbar = MenuItemBuilder::with_id("toggle_taskbar", "显示 / 隐藏嵌入任务栏")
@@ -400,6 +429,45 @@ pub fn open_page_in_main(app: &AppHandle, page: &str) {
     let _ = app.emit_to("main", "prism://navigate-page", page.to_string());
 }
 
+// Keep the nearest edges anchored, even on monitors to the left of the primary.
+fn anchored(start: i32, old: i32, new: i32, origin: i32, extent: i32) -> i32 {
+    let closer_to_end = start - origin > origin + extent - (start + old);
+    let pos = if closer_to_end { start + old - new } else { start };
+    pos.clamp(origin, origin + (extent - new).max(0))
+}
+
+pub fn resize_widget(window: &WebviewWindow, layout: &str) -> Result<(), tauri::Error> {
+    let (w, h) = match (window.label(), layout) {
+        ("orb", "dial") => (116., 116.),
+        ("orb", "pill") => (194., 64.),
+        ("orb", "tile") => (96., 86.),
+        ("popover", "full") => (368., 660.),
+        ("popover", "trend") => (340., 240.),
+        ("popover", "mini") => (288., 104.),
+        _ => return Ok(()),
+    };
+    let Some(monitor) = window.current_monitor()? else { return Ok(()) };
+    let area = monitor.work_area();
+    let scale = window.scale_factor()?;
+    let pos = window.outer_position()?;
+    let old = window.outer_size()?;
+    let width = ((w * scale).round() as u32).min(area.size.width);
+    let height = ((h * scale).round() as u32).min(area.size.height);
+    let x = anchored(pos.x, old.width as i32, width as i32, area.position.x, area.size.width as i32);
+    let y = anchored(pos.y, old.height as i32, height as i32, area.position.y, area.size.height as i32);
+    window.set_size(tauri::PhysicalSize::new(width, height))?;
+    window.set_position(PhysicalPosition::new(x, y))
+}
+
+#[test]
+fn widget_resize_preserves_edges_and_clamps_to_work_area() {
+    assert_eq!(anchored(20, 368, 288, 0, 1920), 20);
+    assert_eq!(anchored(1520, 368, 288, 0, 1920), 1600);
+    assert_eq!(anchored(-310, 288, 368, -1920, 1920), -390);
+    assert_eq!(anchored(800, 104, 660, 0, 900), 240);
+    assert_eq!(anchored(-10, 116, 194, 0, 900), 0);
+}
+
 /// Floating Circular Liquid Glass Speedometer Orb (mutually exclusive with Popover!)
 pub fn ensure_orb_window(app: &AppHandle, show: bool) -> Result<bool, String> {
     if show {
@@ -508,11 +576,15 @@ pub fn toggle_popover_window(app: &AppHandle) -> Result<bool, String> {
         }
     }
 
+    if let Some(cache) = APPLIED_MATERIAL.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.remove("popover");
+        }
+    }
     let pop =
         WebviewWindowBuilder::new(app, "popover", WebviewUrl::App("index.html#popover".into()))
             .title("PrismDeck Live")
             .inner_size(368.0, 660.0)
-            .min_inner_size(330.0, 480.0)
             .decorations(false)
             .transparent(true)
             .always_on_top(true)
@@ -521,7 +593,7 @@ pub fn toggle_popover_window(app: &AppHandle) -> Result<bool, String> {
             .build()
             .map_err(|e| e.to_string())?;
 
-    apply_window_material(&pop, "liquid", None);
+    sync_popover_material(&pop);
     #[cfg(windows)]
     {
         apply_toolwindow_style(&pop, false);
@@ -601,7 +673,7 @@ pub fn ensure_taskbar_window(app: &AppHandle, show: bool, offset_x: i32) -> Resu
         let tb =
             WebviewWindowBuilder::new(app, "taskbar", WebviewUrl::App("index.html#taskbar".into()))
                 .title("PrismDeck Taskbar")
-                .inner_size(174.0, 38.0)
+                .inner_size(198.0, 38.0)
                 .decorations(false)
                 .transparent(true)
                 .shadow(false)
@@ -649,6 +721,21 @@ pub fn apply_toolwindow_style(win: &WebviewWindow, no_activate: bool) {
     }
 }
 
+#[cfg(any(windows, test))]
+fn taskbar_left(left: i32, notify: i32, width: i32, scale: f64, offset: i32) -> i32 {
+    let latest = notify - width - (8.0 * scale).round() as i32;
+    let preferred = notify - width - (20.0 * scale).round() as i32;
+    preferred.saturating_add(offset).min(latest).max(left + 8)
+}
+
+#[test]
+fn taskbar_reserves_the_notification_area_even_with_a_positive_offset() {
+    assert_eq!(taskbar_left(0, 1663, 198, 1., 0), 1445);
+    assert_eq!(taskbar_left(0, 1663, 198, 1., 500), 1457);
+    assert_eq!(taskbar_left(-1920, -300, 297, 1.5, -20), -647);
+    assert_eq!(taskbar_left(0, 1663, 198, 1., i32::MIN), 8);
+}
+
 #[cfg(windows)]
 pub fn dock_to_windows_taskbar(win: &WebviewWindow, offset_x: i32) {
     use std::ffi::OsStr;
@@ -668,7 +755,7 @@ pub fn dock_to_windows_taskbar(win: &WebviewWindow, offset_x: i32) {
     }
     let Ok(hwnd) = win.hwnd() else { return };
     let scale = win.scale_factor().unwrap_or(1.0);
-    let w_px = (174.0 * scale) as i32;
+    let w_px = (198.0 * scale).round() as i32;
     let h_px = (38.0 * scale) as i32;
 
     unsafe {
@@ -688,17 +775,19 @@ pub fn dock_to_windows_taskbar(win: &WebviewWindow, offset_x: i32) {
             notify_cls.as_ptr(),
             std::ptr::null(),
         );
-        let mut anchor_right = tray_rect.right - (220.0 * scale) as i32;
+        let mut anchor_right = tray_rect.right - (300.0 * scale) as i32;
         if !notify_hwnd.is_null() {
             let mut notify_rect: RECT = std::mem::zeroed();
             if GetWindowRect(notify_hwnd, &mut notify_rect) != 0
                 && notify_rect.left > tray_rect.left
             {
-                anchor_right = notify_rect.left - (8.0 * scale) as i32;
+                anchor_right = notify_rect.left;
             }
         }
-        let tray_h = (tray_rect.bottom - tray_rect.top).max(h_px);
-        let x = (anchor_right - w_px).saturating_add(offset_x).max(tray_rect.left + 8);
+        let tray_h = tray_rect.bottom - tray_rect.top;
+        if tray_h <= 0 || tray_h > tray_rect.right - tray_rect.left { return; }
+        let h_px = h_px.min(tray_h);
+        let x = taskbar_left(tray_rect.left, anchor_right, w_px, scale, offset_x);
         let y = tray_rect.top + (tray_h - h_px) / 2;
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetParent,SetParent,GetWindowLongPtrW,SetWindowLongPtrW,GWL_STYLE,WS_CHILD,WS_POPUP,HWND_TOP,SWP_FRAMECHANGED};
         let widget = hwnd.0 as _;
@@ -710,7 +799,24 @@ pub fn dock_to_windows_taskbar(win: &WebviewWindow, offset_x: i32) {
         }
         if GetParent(widget)==tray_hwnd {
             let mut current:RECT=std::mem::zeroed();
-            if GetWindowRect(widget,&mut current)!=0 && (current.left,current.top,current.right,current.bottom)==(x,y,x+w_px,y+h_px) {return;}
+            if GetWindowRect(widget,&mut current)!=0 && (current.left,current.top,current.right,current.bottom)==(x,y,x+w_px,y+h_px) {
+                // Explorer can raise its XAML host without changing our rectangle.
+                use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SWP_NOMOVE, SWP_NOSIZE, SWP_ASYNCWINDOWPOS};
+                let mut sibling = GetWindow(widget, GW_HWNDPREV);
+                for _ in 0..64 {
+                    if sibling.is_null() { break; }
+                    let mut r: RECT = std::mem::zeroed();
+                    if IsWindowVisible(sibling) != 0 && GetWindowRect(sibling, &mut r) != 0
+                        && r.left < current.right && r.right > current.left
+                        && r.top < current.bottom && r.bottom > current.top {
+                        SetWindowPos(widget, HWND_TOP, 0, 0, 0, 0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
+                        break;
+                    }
+                    sibling = GetWindow(sibling, GW_HWNDPREV);
+                }
+                return;
+            }
             SetWindowPos(widget,HWND_TOP,x-tray_rect.left,y-tray_rect.top,w_px,h_px,SWP_NOACTIVATE|SWP_FRAMECHANGED);
             return;
         }

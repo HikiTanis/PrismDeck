@@ -1208,8 +1208,8 @@ export default function App({
                   type="button"
                   className={`rail-widget-pill ${orbActive ? "active" : ""}`}
                   title={t(
-                    "显示 / 隐藏圆形液态玻璃悬浮球",
-                    "Toggle Circular Glass Orb",
+                    "显示 / 隐藏桌面悬浮球",
+                    "Toggle Floating Orb",
                   )}
                   onClick={() => {
                     void api.toggleOrb?.().then((shown) => {
@@ -1224,10 +1224,10 @@ export default function App({
                       } else {
                         setNotice(
                           shown
-                            ? t("已打开圆形悬浮球", "Circular Glass Orb shown")
+                            ? t("已打开悬浮球", "Floating Orb shown")
                             : t(
-                                "已隐藏圆形悬浮球",
-                                "Circular Glass Orb hidden",
+                                "已隐藏悬浮球",
+                                "Floating Orb hidden",
                               ),
                         );
                       }
