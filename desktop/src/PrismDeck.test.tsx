@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { beforeEach, afterEach, expect, test, vi } from "vitest";
-import { act, render, screen, cleanup, within, fireEvent } from "@testing-library/react";
+import { act, render, screen, cleanup, within, fireEvent, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import App from "./App";
 import { Operations } from "./Operations";
@@ -717,9 +717,19 @@ test("Cross-source delete reviews each source separately, preserves shared proje
   await user.click(within(dialog).getByRole("button", { name: "按组确认移入回收站" }));
   await within(dialog).findByText(/1 组已完成，1 组失败/);
 
-  await user.click(within(dialog).getByRole("button", { name: /核对范围 \(Antigravity\)/ }));
-  await user.click(within(dialog).getByRole("button", { name: "重试失败组" }));
+  // Post-delete verification can finish after the failure summary renders.
+  const clickWhenEnabled = async (name: RegExp) => {
+    const button = await waitFor(() => {
+      const target = within(dialog).getByRole<HTMLButtonElement>("button", { name });
+      expect(target.disabled).toBe(false);
+      return target;
+    }, { timeout: 5000 });
+    await user.click(button);
+  };
+  await clickWhenEnabled(/核对范围 \(Antigravity\)/);
+  await clickWhenEnabled(/^重试失败组$/);
   await within(dialog).findByText(/全部 2 个来源的删除操作已完成/);
+  expect(agDeleteCalls).toBe(2);
   // Codex delete was called ONLY ONCE (never retried!)
   const codexDeletes = operate.mock.calls.filter(
     ([r]) => r.action === "delete" && r.provider === "codex",
