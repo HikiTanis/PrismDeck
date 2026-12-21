@@ -534,6 +534,42 @@ mod tests {
     }
 
     #[test]
+    fn helium_cache_rates_and_model_variants() {
+        let jan12 = DateTime::parse_from_rfc3339("2027-01-12T00:00:00Z").unwrap().timestamp_millis();
+        let cost = |model, time| estimate_cost_and_cache_savings_usd(
+            model, 1_000_000, 100_000, 800_000, 100_000, PriceContext::at(Some(time)),
+        );
+        for model in ["gemini-helium", "models/gemini-helium", "Gemini Helium (XHigh)",
+                      "google/gemini-helium-tiered-high", "gemini-4-helium-xhigh"] {
+            assert_eq!(cost(model, jan12 - 1), Some((1.11, 1.14)), "{model}");
+            assert_eq!(cost(model, jan12), Some((1.1475, 1.14)), "{model}");
+        }
+        assert_eq!(cost("gemini-helium-tiered-preview", jan12), None);
+        assert_eq!(cost("gemini-4-hydrogen", jan12 - 1), Some((1.11, 1.14)));
+    }
+
+    #[test]
+    fn december_prices_respect_provider_and_peak_hours() {
+        let price = |id, at: &str, provider| {
+            let ms = DateTime::parse_from_rfc3339(at).unwrap().timestamp_millis();
+            estimate_api_cost_usd(id, 100_000, 0, 0, 0, PriceContext::at(Some(ms)).with_provider(provider))
+        };
+        let peak = "2026-12-21T02:00:00Z";
+        let off = "2026-12-21T05:00:00Z";
+        assert_eq!(price("deepseek-v4.1-flash-1214", peak, None), Some(0.03));
+        assert_eq!(price("deepseek-v4.1-flash-1214", off, None), Some(0.015));
+        assert_eq!(price("deepseek-v4.1-flash-ultra-fast", off, Some("opencode")), Some(0.12));
+        for (model, expected) in [("gemini-helium", 0.15), ("qwen4-max-preview", 0.15),
+            ("glm-5.4", 0.14), ("minimax-m4", 0.08), ("minimax-m4-highspeed", 0.16),
+            ("claude-opus-5-5", 0.4)] {
+            assert_eq!(price(model, peak, None), Some(expected), "{model}");
+        }
+        let meta = serde_json::json!({"prompt_cache_retention":"12h"});
+        assert_eq!(estimate_api_cost_usd("gpt-6.1-terra-healthcare", 100_000, 0, 0, 100_000,
+            PriceContext::codex(None, Some("openai"), &meta)), Some(0.25));
+    }
+
+    #[test]
     fn astra_63_prices_each_request_at_its_own_context_and_speed() {
         let price = |model, input, meta: Value| {
             estimate_cost_and_cache_savings_usd(

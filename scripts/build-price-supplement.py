@@ -33,7 +33,7 @@ def schedule(cost):
     return result
 
 
-def build(schema, api, revision):
+def build(schema, api, revision, previous=None):
     schedules, indices = [], {}
 
     def index(row):
@@ -43,6 +43,10 @@ def build(schema, api, revision):
             schedules.append(row)
         return indices[key]
 
+    # Keep existing numeric references stable across snapshot updates.
+    if previous:
+        for row in previous["schedules"]:
+            index(row)
     defaults = {}
     seed = schema.split("let pricing_data = [", 1)[1].split("];", 1)[0]
     seed = re.sub(r"(?m)^\s*//.*$", "", seed)
@@ -90,14 +94,28 @@ def build(schema, api, revision):
             defaults[key] = next(iter(offers.values()))
         elif "openrouter" in offers:
             defaults[key] = offers["openrouter"]
+    # Retired routes still occur in local conversation histories. Remap their
+    # schedule indices only after the current sources have set all live rates.
+    if previous:
+        def retain(target, old):
+            for key, value in sorted(old.items()):
+                if key not in target:
+                    target[key] = index(previous["schedules"][value])
+
+        retain(defaults, previous["defaults"])
+        for provider, old in sorted(previous["providers"].items()):
+            retain(providers.setdefault(provider, {}), old)
     return dict(ccSwitchRevision=revision, modelsDevSha256=hashlib.sha256(api).hexdigest(),
                 schedules=schedules, providers=providers, defaults=defaults)
 
 
 if __name__ == "__main__":
-    schema_file, api_file, revision, out = sys.argv[1:]
+    schema_file, api_file, revision, out, *prior = sys.argv[1:]
+    if len(prior) > 1:
+        raise SystemExit("Expected schema.rs api.json revision output.json [previous.json]")
     schema = Path(schema_file)
-    data = build(schema.read_text(encoding="utf-8"), Path(api_file).read_bytes(), revision)
+    previous = json.loads(Path(prior[0]).read_text(encoding="utf-8")) if prior else None
+    data = build(schema.read_text(encoding="utf-8"), Path(api_file).read_bytes(), revision, previous)
     license_text = (schema.parents[3] / "LICENSE").read_text(encoding="utf-8")
     data["license"] = license_text.replace("Copyright (c) 2025 Jason Young",
         "Copyright (c) 2025 Jason Young (CC Switch)\nCopyright (c) 2025 models.dev")

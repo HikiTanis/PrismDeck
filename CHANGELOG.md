@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.0.3] - 2026-12-21（正式版 / Stable）
+
+- 新增 Gemini Helium（氦）、DeepSeek V4.1 Flash 1214、Qwen4 Max、GLM-5.4、MiniMax M4 和 M4 Highspeed 计价。更新 OpenCode 等供应商线路，保留已下线模型的历史参考价。按请求时间区分 Gemini 缓存写入价格，按明确记录的缓存期限计算 GPT-6.2 Sol、6.1 Terra 和 6 Luna 的 12 小时写入费用。
+- Added pricing for Gemini Helium, DeepSeek V4.1 Flash 1214, Qwen4 Max, GLM-5.4, MiniMax M4 and M4 Highspeed. Updated provider routes, including OpenCode, and retained historical fallback rates. Gemini cache writes use the request date. GPT-6.2 Sol, 6.1 Terra and 6 Luna use 12-hour write rates when the log records that retention period.
+
 ## [3.0.2] - 2026-12-21（正式版 / Stable）
 
 - 修复 OpenCode 删除核查误拦截本地 `event_sequence` 的问题。移入回收站可一并恢复事件日志，永久删除会清除对应日志。共享、带同步归属或事件异常的会话仍需在 OpenCode 中处理。 [发布说明](docs/releases/v3.0.2.md)

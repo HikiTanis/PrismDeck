@@ -1900,6 +1900,32 @@ mod tests {
     }
 
     #[test]
+    fn helium_history_matches_across_antigravity_and_gemini_cli() {
+        let base = std::env::temp_dir().join(format!("prism-helium-{}-{}", std::process::id(), crate::telemetry::now_ms()));
+        let logs = base.join("brain/test/.system_generated/logs");
+        fs::create_dir_all(&logs).unwrap();
+        let ag = logs.join("transcript.jsonl");
+        let cli = base.join("session.json");
+        let stamp = "2026-12-21T00:00:00Z";
+        fs::write(&ag, serde_json::json!({"type":"PLANNER_RESPONSE","step_index":1,
+            "created_at":stamp,"model":"gemini-helium-tiered-xhigh","input_tokens":2000,
+            "cache_read_tokens":8000,"output_tokens":1000}).to_string()).unwrap();
+        fs::write(&cli, serde_json::json!({"sessionId":"test","messages":[{"type":"gemini",
+            "timestamp":stamp,"model":"models/gemini-helium",
+            "tokens":{"input":10000,"cached":8000,"output":900,"thoughts":100}}]}).to_string()).unwrap();
+        let mut rows = Vec::new();
+        collect_antigravity_events(&ag, &mut rows);
+        collect_gemini_cli_events(&cli, &mut rows);
+        fs::remove_dir_all(base).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!((row.input_tokens, row.cache_read_tokens, row.output_tokens), (10000, 8000, 1000));
+            assert_eq!(row.api_usd, Some(0.0111));
+            assert_eq!(row.cache_saved_usd, Some(0.0114));
+        }
+    }
+
+    #[test]
     fn terminal_antigravity_errors_retain_billed_usage() {
         let mut row = serde_json::json!({"type":"PLANNER_RESPONSE","status":"ERROR",
             "input_tokens":12,"cache_read_tokens":100,"cache_write_tokens":3,"output_tokens":7});

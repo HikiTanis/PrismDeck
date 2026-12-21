@@ -2,15 +2,15 @@
 
 本仓库当前版本采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE)。除第 2 条列明的 Anthropic 及相关主体外，其他使用者可按协议商用、修改和分发。再分发时须保留版权声明、许可声明及第 2 条限制。第三方组件和已发布版本适用各自随附的许可。
 
-> **PrismDeck `v3.0.2` 正式版** 支持在 Windows 上查看六个 AI 编程助手的实时速度、估算 API 等效费用，并按项目管理本机对话。
+> **PrismDeck `v3.0.3` 正式版** 支持在 Windows 上查看六个 AI 编程助手的实时速度、估算 API 等效费用，并按项目管理本机对话。
 
 PrismDeck 在本机统一聚合 **Codex、Google Antigravity、DeepSeek Harness (DSH)、OpenCode、Claude Code、Gemini CLI** 六大 AI 编程助手的实时输出速度、Token 用量与费用估算、订阅额度、全文搜索与安全备份/恢复工作流。所有数据留在本地，**不读取任何登录 Cookie、OAuth Token 或 API Key**，也支持一键彻底离线（Air-Gap）。
 
-[English](README.en.md) · [下载 Windows x64 正式版](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.2) · [v3.0.2 发布说明](docs/releases/v3.0.2.md) · [从旧版升级](docs/UPDATES.md)
+[English](README.en.md) · [下载 Windows x64 正式版](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.3) · [v3.0.3 发布说明](docs/releases/v3.0.3.md) · [从旧版升级](docs/UPDATES.md)
 
 ---
 
-**3.0.2 更新**　修复 OpenCode 删除核查误拦截本地 `event_sequence` 的问题。移入回收站可一并恢复事件日志，永久删除会清除对应日志。共享、带同步归属或事件异常的会话仍需在 OpenCode 中处理。
+**3.0.3 更新**　新增 Gemini Helium（氦）、DeepSeek V4.1 Flash 1214、Qwen4 Max、GLM-5.4、MiniMax M4 和 M4 Highspeed 计价。更新 OpenCode 等供应商线路，保留已下线模型的历史参考价。按请求时间区分 Gemini 缓存写入价格，按明确记录的缓存期限计算 GPT-6.2 Sol、6.1 Terra 和 6 Luna 的 12 小时写入费用。
 
 ## 核心亮点
 
@@ -23,7 +23,7 @@ PrismDeck 在本机统一聚合 **Codex、Google Antigravity、DeepSeek Harness 
 
 ---
 
-## 6 大 Harness 支持矩阵（`v3.0.2`）
+## 6 大 Harness 支持矩阵（`v3.0.3`）
 
 | Harness | 实时测速 | 用量历史 & FTS5 搜索 | 对话备份 / 原 ID 导入 | 项目文件整包备份 | 回收站 / 还原 / 彻底清除 | 归档与特殊能力 |
 | --- | :---: | :---: | :---: | :---: | :---: | --- |
@@ -40,12 +40,12 @@ PrismDeck 在本机统一聚合 **Codex、Google Antigravity、DeepSeek Harness 
 
 ## 下载与安装（Windows x64）
 
-首次使用可下载 Windows x64 安装包或便携包。已使用 `v2.1.0` 至 `v2.2.1`、`v3.0.0-beta.x`、`v3.0.0` 和 `v3.0.1` 的用户，可在应用中点击「检查更新」，确认后再下载并重启。[正式版下载](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.2) · [升级说明](docs/UPDATES.md)
+首次使用可下载 Windows x64 安装包或便携包。已使用 `v2.1.0` 至 `v2.2.1`、`v3.0.0-beta.x`、`v3.0.0` 至 `v3.0.2` 的用户，可在应用中点击「检查更新」，确认后再下载并重启。[正式版下载](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.3) · [升级说明](docs/UPDATES.md)
 
 | 文件 | 说明 |
 | --- | --- |
-| `AI-Conversation-Manager-3.0.2-Windows-x64-Setup.exe` | 当前用户安装包，支持中英文安装向导，安装后显示为 **PrismDeck** |
-| `AI-Conversation-Manager-3.0.2-Windows-x64-Portable.zip` | 免安装便携版，完整解压后运行 `Start.cmd` 或 `conversation-manager-desktop.exe`（保留同级 `engine/`） |
+| `AI-Conversation-Manager-3.0.3-Windows-x64-Setup.exe` | 当前用户安装包，支持中英文安装向导，安装后显示为 **PrismDeck** |
+| `AI-Conversation-Manager-3.0.3-Windows-x64-Portable.zip` | 免安装便携版，完整解压后运行 `Start.cmd` 或 `conversation-manager-desktop.exe`（保留同级 `engine/`） |
 | `SHA256SUMS.txt` | 官方 SHA-256 校验和清单 |
 | `update.json` | 正式版更新清单，包含安装包和便携包的下载地址、文件大小与 SHA-256 |
 
@@ -59,7 +59,7 @@ PrismDeck 在本机统一聚合 **Codex、Google Antigravity、DeepSeek Harness 
 - **校验提示**：当前 Windows 可执行文件**未进行 Authenticode 代码签名**，首次运行可能出现 SmartScreen 提示。请在运行前与 `SHA256SUMS.txt` 核对哈希：
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.2-Windows-x64-Portable.zip
+Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.3-Windows-x64-Portable.zip
 ```
 
 ---
@@ -87,7 +87,7 @@ Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.2-Windows-x64-Porta
 | 软件内更新与双仓库校验机制 | [docs/UPDATES.md](docs/UPDATES.md) | [docs/UPDATES.en.md](docs/UPDATES.en.md) |
 | 桌面开发与测试命令 | [desktop/README.md](desktop/README.md) | [desktop/README.en.md](desktop/README.en.md) |
 | 维护者发布清单 | [docs/RELEASING.zh-CN.md](docs/RELEASING.zh-CN.md) | [docs/RELEASING.md](docs/RELEASING.md) |
-| 更新日志与版本说明 | [CHANGELOG.md](CHANGELOG.md) · [v3.0.2](docs/releases/v3.0.2.md) | [CHANGELOG.md](CHANGELOG.md) · [v3.0.2](docs/releases/v3.0.2.md) |
+| 更新日志与版本说明 | [CHANGELOG.md](CHANGELOG.md) · [v3.0.3](docs/releases/v3.0.3.md) | [CHANGELOG.md](CHANGELOG.md) · [v3.0.3](docs/releases/v3.0.3.md) |
 | 社区与安全策略 | [.github/SECURITY.md](.github/SECURITY.md) · [.github/SUPPORT.md](.github/SUPPORT.md) · [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) | [LICENSE](LICENSE) · [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
 
 ---
@@ -101,4 +101,4 @@ Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.2-Windows-x64-Porta
 .\scripts\package.ps1 -SkipUiTests
 ```
 
-打包产物与校验和输出至 `release/v3.0.2/`。日常快速开发与分模块测试命令见 [桌面开发说明](desktop/README.md)。
+打包产物与校验和输出至 `release/v3.0.3/`。日常快速开发与分模块测试命令见 [桌面开发说明](desktop/README.md)。

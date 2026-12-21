@@ -8,12 +8,12 @@ When a newer stable release is found, PrismDeck displays its version and release
 
 ## Upgrading from 2.x, a 3.0 beta or 3.0.0
 
-- On `v2.1.0` through `v2.2.1`, `v3.0.0-beta.x`, `v3.0.0`, and `v3.0.1`, select **Check for updates** to find `v3.0.2`. Confirm to download and restart. Semantic version ordering places `3.0.2` above `3.0.0-beta.3`.
+- On `v2.1.0` through `v2.2.1`, `v3.0.0-beta.x`, `v3.0.0`, `v3.0.1`, and `v3.0.2`, select **Check for updates** to find `v3.0.3`. Confirm to download and restart. Semantic version ordering places `3.0.3` above `3.0.0-beta.3`.
 - The updater accepts only published stable releases with three numeric version components. You can download pre-release builds separately from GitHub Releases.
-- Older updaters check the repository path and the filename. The following conventions keep these checks compatible with `v3.0.2`.
+- Older updaters check the repository path and the filename. The following conventions keep these checks compatible with `v3.0.3`.
   - The desktop executable is `conversation-manager-desktop.exe`. Windows assets use `AI-Conversation-Manager-<version>-Windows-x64-Setup.exe` or `-Portable.zip`.
   - Download URLs in `update.json` use the original repository path, `HikiTanis/ai-conversation-manager`. GitHub redirects those URLs to `HikiTanis/PrismDeck`.
-  - From `v3.0.0-beta.3` onward, the updater queries `HikiTanis/PrismDeck` first and accepts both repository paths. If your older client cannot retrieve the manifest or reports invalid package metadata, download the matching package manually. [Stable v3.0.2](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.2)
+  - From `v3.0.0-beta.3` onward, the updater queries `HikiTanis/PrismDeck` first and accepts both repository paths. If your older client cannot retrieve the manifest or reports invalid package metadata, download the matching package manually. [Stable v3.0.3](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.3)
 
 ## Installer Builds
 
