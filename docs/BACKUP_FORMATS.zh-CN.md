@@ -12,7 +12,7 @@ PrismDeck（原 AI Conversation Manager）严格区分**用户主动创建的正
 
 ---
 
-## 格式与回收站总览（`v3.0.1`）
+## 格式与回收站总览（`v3.0.2`）
 
 | 来源 | 仅对话备份包 | 完整项目 + 文件备份包 | 仅导入兼容旧包 | 应用回收站位置 |
 | --- | --- | --- | --- | --- |
@@ -38,6 +38,7 @@ PrismDeck（原 AI Conversation Manager）严格区分**用户主动创建的正
 | 单行 JSONL 最大长度 | **64 MiB** | — |
 
 ### OpenCode（`.opencodechat`）
+- 本地删除会核对 `event_sequence` 和 `event` 的归属与连续性。移入回收站会保留事件日志，恢复时一并写回。永久删除会同时删除对应日志。日志可能含已替换或移除的消息，因此不写入便携备份包。带同步归属、共享记录或异常事件的会话仍须在 OpenCode 中处理。
 - 从已初始化的 `opencode.db` 完整导出关系表记录（`session`、`project`、`message`、`part` 及可选的 `session_message`、`todo`）。
 - 支持**「包含后代」**：递归收集 `parent_id` 子/孙代会话树，使备份范围与删除范围完全一致。
 - **导入语义（`opencode_store.rs`）**：单 SQLite 事务写入，保留原会话 ID 与项目归属，跳过已有相同记录，遇到内容冲突拒绝覆盖。

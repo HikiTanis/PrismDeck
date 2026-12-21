@@ -108,7 +108,7 @@ pub(crate) fn claude_raw_session_id(canonical_id: &str) -> &str {
         .unwrap_or(canonical_id)
 }
 
-fn rows(conn: &Connection, sql: &str, key: &str) -> Result<Vec<Value>> {
+pub(crate) fn rows(conn: &Connection, sql: &str, key: &str) -> Result<Vec<Value>> {
     let mut stmt = conn.prepare_cached(sql)?;
     let names: Vec<_> = stmt.column_names().into_iter().map(str::to_owned).collect();
     let mut rows = stmt.query([key])?;

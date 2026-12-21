@@ -12,7 +12,7 @@ Packages cannot be cross-imported between different providers; renaming a file e
 
 ---
 
-## Formats & Trash at a Glance (`v3.0.1`)
+## Formats & Trash at a Glance (`v3.0.2`)
 
 | Provider | Chat-only package | Full project + files package | Legacy import-only | App trash storage |
 | --- | --- | --- | --- | --- |
@@ -38,6 +38,7 @@ These three providers use the unified `prismdeck-session-export` (schema `1`) ZI
 | Max single JSONL line | **64 MiB** | — |
 
 ### OpenCode (`.opencodechat`)
+- Local deletion checks ownership and sequence continuity in `event_sequence` and `event`. Trash retains these logs for restoration. Permanent deletion removes them with the session. Portable backups omit the logs because they may include replaced or removed messages. Manage sessions with sync owners, shares or inconsistent events in OpenCode.
 - Exports complete relational dumps (`session`, `project`, `message`, `part`, plus optional `session_message` and `todo` rows) from an initialized `opencode.db` SQLite database.
 - Supports **`Include descendants`**: recursively collects child/grandchild `parent_id` session trees so backup scope matches deletion scope.
 - **Import semantics (`opencode_store.rs`)**: runs inside a single SQLite transaction, preserves original session IDs and project links, skips already-identical rows, and rejects conflicting existing sessions rather than overwriting.

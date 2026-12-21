@@ -1,6 +1,9 @@
 # Changelog
 
-## [Unreleased]（未发布）
+## [3.0.2] - 2026-12-21（正式版 / Stable）
+
+- 修复 OpenCode 删除核查误拦截本地 `event_sequence` 的问题。移入回收站可一并恢复事件日志，永久删除会清除对应日志。共享、带同步归属或事件异常的会话仍需在 OpenCode 中处理。 [发布说明](docs/releases/v3.0.2.md)
+- Fixed OpenCode deletion checks that blocked local `event_sequence` records. Trash preserves event logs for restoration. Permanent deletion removes them. Manage shared sessions, sessions with a sync owner, or inconsistent logs in OpenCode. [Release notes](docs/releases/v3.0.2.md)
 
 - PrismDeck 项目许可由 MIT 改为 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE)。第三方组件及此前发布的版本保留原许可。
 - PrismDeck now uses [MITNC-1.0 (MIT + NO CLAUDE)](LICENSE) in place of MIT. Third-party components and previous releases retain their original licenses.

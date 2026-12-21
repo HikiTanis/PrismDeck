@@ -111,6 +111,58 @@ fn normalized(mut d: Value) -> Value {
     }
     d
 }
+// Event logs can contain superseded messages. Keep them local to trash and
+// the scope token, never in portable packages or their import path.
+fn validate_events(id: &str, head: &Value, events: &[Value]) -> Result<()> {
+    if head["aggregate_id"] != id || !head["owner_id"].is_null() {
+        return Err("OpenCode 事件存在同步归属或会话冲突，请在原客户端管理。".into());
+    }
+    if events.is_empty() || head["seq"].as_u64() != Some(events.len() as u64 - 1) {
+        return Err("OpenCode 事件序列不完整，请在原客户端管理。".into());
+    }
+    for (seq, event) in events.iter().enumerate() {
+        if event["aggregate_id"] != id
+            || event["seq"].as_u64() != Some(seq as u64)
+            || serde_json::from_str::<Value>(event["data"].as_str().ok_or("Invalid event")?)?
+                ["sessionID"]
+                != id
+        {
+            return Err("OpenCode 事件归属或顺序异常，已停止操作。".into());
+        }
+    }
+    Ok(())
+}
+
+fn local_dump(c: &Connection, id: &str) -> Result<Value> {
+    use crate::native_export::rows;
+    let mut dump = opencode_dump(c, id)?;
+    let mut heads = if exists(c, "event_sequence")? {
+        rows(c, "SELECT * FROM event_sequence WHERE aggregate_id=?1", id)?
+    } else {
+        Vec::new()
+    };
+    let events = if exists(c, "event")? {
+        rows(
+            c,
+            "SELECT * FROM event WHERE aggregate_id=?1 ORDER BY seq",
+            id,
+        )?
+    } else {
+        Vec::new()
+    };
+    if heads.is_empty() && events.is_empty() {
+        return Ok(dump);
+    }
+    if heads.len() != 1 {
+        return Err("OpenCode 事件序列缺失或重复，已停止操作。".into());
+    }
+    let head = heads.pop().unwrap();
+    validate_events(id, &head, &events)?;
+    dump["event_sequence"] = head;
+    dump["events"] = events.into();
+    Ok(dump)
+}
+
 fn restore(c: &Connection, dumps: &[Value]) -> Result<usize> {
     // Order ancestors before descendants so foreign keys on session(parent_id) always succeed on empty DBs.
     let mut by_id = std::collections::HashMap::<String, usize>::new();
@@ -180,10 +232,20 @@ fn restore(c: &Connection, dumps: &[Value]) -> Result<usize> {
             }
         }
         if has(c, "session", "id", &id)? {
-            if normalized(opencode_dump(c, &id)?) != normalized(d.clone()) {
+            let existing = if d.get("event_sequence").is_some() || d.get("events").is_some() {
+                local_dump(c, &id)?
+            } else {
+                opencode_dump(c, &id)?
+            };
+            if normalized(existing) != normalized(d.clone()) {
                 return Err(format!("同 ID 会话内容冲突：{id}").into());
             }
             continue;
+        }
+        for table in ["event_sequence", "event"] {
+            if exists(c, table)? && has(c, table, "aggregate_id", &id)? {
+                return Err("目标已有同 ID 的 OpenCode 事件，已停止恢复。".into());
+            }
         }
         insert(c, &mut schema, "session", session)?;
         pending.push(d);
@@ -196,6 +258,14 @@ fn restore(c: &Connection, dumps: &[Value]) -> Result<usize> {
             }
         }
         let mut messages = BTreeSet::new();
+        if d.get("event_sequence").is_some() || d.get("events").is_some() {
+            let events = d["events"].as_array().ok_or("Missing OpenCode events")?;
+            validate_events(&id, &d["event_sequence"], events)?;
+            insert(c, &mut schema, "event_sequence", &d["event_sequence"])?;
+            for event in events {
+                insert(c, &mut schema, "event", event)?;
+            }
+        }
         for (key, table) in CHILDREN {
             if let Some(rs) = d.get(key) {
                 for row in rs.as_array().ok_or("Invalid session rows")? {
@@ -216,6 +286,12 @@ fn restore(c: &Connection, dumps: &[Value]) -> Result<usize> {
     Ok(pending.len())
 }
 pub(crate) fn import(home: &Path, dumps: &[Value], apply: bool) -> Result<Value> {
+    if dumps
+        .iter()
+        .any(|d| d.get("events").is_some() || d.get("event_sequence").is_some())
+    {
+        return Err("Portable packages cannot install OpenCode event logs".into());
+    }
     let mut c = open(home, true)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let count = restore(&tx, dumps)?;
@@ -316,7 +392,6 @@ fn selected(c: &Connection, ids: &[String]) -> Result<Selection> {
             ("session_share", "session_id"),
             ("session_input", "session_id"),
             ("session_context_epoch", "session_id"),
-            ("event_sequence", "aggregate_id"),
         ] {
             if exists(c, table)?
                 && c.query_row(
@@ -348,7 +423,7 @@ fn selected(c: &Connection, ids: &[String]) -> Result<Selection> {
     let mut sessions = Vec::with_capacity(set.len());
     let mut payload = vec![b'['];
     for id in set {
-        let dump = opencode_dump(c, &id)?;
+        let dump = local_dump(c, &id)?;
         if !sessions.is_empty() {
             payload.push(b',');
         }
@@ -366,6 +441,13 @@ fn selected(c: &Connection, ids: &[String]) -> Result<Selection> {
 
 // Reject dependent rows from newer schemas rather than silently cascading them.
 fn check_delete_schema(c: &Connection) -> Result<()> {
+    if exists(c, "event")? && c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list('event')
+         WHERE lower([table]) IN ('event_sequence','session','message','part','todo','session_message','event')
+         AND NOT ([table]='event_sequence' AND [from]='aggregate_id' AND [to] IS 'aggregate_id'))",
+        [], |r| r.get::<_,bool>(0))? {
+        return Err("未知 OpenCode 事件关联，已停止删除".into());
+    }
     let mut q=c.prepare("SELECT m.name FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) f WHERE m.type='table' AND f.\"table\"=?1")?;
     for (parent, allowed) in [
         (
@@ -385,6 +467,8 @@ fn check_delete_schema(c: &Connection) -> Result<()> {
         ("part", &[][..]),
         ("todo", &[][..]),
         ("session_message", &[][..]),
+        ("event_sequence", &["event"][..]),
+        ("event", &[][..]),
     ] {
         for child in q.query_map([parent], |r| r.get::<_, String>(0))? {
             if !allowed.contains(&child?.as_str()) {
@@ -458,6 +542,13 @@ pub(crate) fn operate(req: &OperationRequest) -> Result<Value> {
                     tx.execute("INSERT INTO prismdeck_trash_v1 VALUES(lower(hex(randomblob(16))),?1,?2,?3,?4)",params![sessions[0]["title"].as_str().unwrap_or("OpenCode"),chrono::Local::now().to_rfc3339(),payload.len(),payload])?;
                 }
                 let mut child_tables = Vec::new();
+                for table in ["event", "event_sequence"] {
+                    if exists(&tx, table)? {
+                        child_tables.push(
+                            tx.prepare(&format!("DELETE FROM {table} WHERE aggregate_id=?1"))?,
+                        );
+                    }
+                }
                 for table in ["part", "message", "todo", "session_message"] {
                     if exists(&tx, table)? {
                         child_tables
@@ -486,6 +577,65 @@ pub(crate) fn operate(req: &OperationRequest) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_events_follow_the_family_and_invalidate_stale_plans() {
+        let dir = std::env::temp_dir().join(format!("prism-oc-events-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let c = Connection::open(dir.join("opencode.db")).unwrap();
+        c.execute_batch(r#"CREATE TABLE project(id TEXT PRIMARY KEY, worktree TEXT);
+            CREATE TABLE session(id TEXT PRIMARY KEY,project_id TEXT,parent_id TEXT,title TEXT);
+            CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER);
+            CREATE TABLE part(id TEXT PRIMARY KEY,session_id TEXT,message_id TEXT,time_created INTEGER);
+            CREATE TABLE event_sequence(aggregate_id TEXT PRIMARY KEY,seq INTEGER NOT NULL,owner_id TEXT);
+            CREATE TABLE event(id TEXT PRIMARY KEY,aggregate_id TEXT NOT NULL REFERENCES event_sequence(aggregate_id) ON DELETE CASCADE,seq INTEGER NOT NULL,type TEXT NOT NULL,data TEXT NOT NULL, UNIQUE(aggregate_id,seq));
+            INSERT INTO project VALUES('p','work');
+            INSERT INTO session VALUES ('a','p',NULL,'A'),('b','p','a','B'),('c','p',NULL,'C');
+            INSERT INTO event_sequence VALUES('a',0,NULL),('b',0,NULL),('c',0,'remote');
+            INSERT INTO event VALUES ('x','a',0,'session.created.1','{"sessionID":"a"}'),
+              ('y','b',0,'session.created.1','{"sessionID":"b"}'),('z','c',0,'session.created.1','{"sessionID":"c"}');"#).unwrap();
+        assert!(selected(&c, &["c".into()]).is_err());
+        assert!(import(&dir, &[local_dump(&c, "a").unwrap()], true).is_err());
+        let mut r:OperationRequest=serde_json::from_value(json!({"provider":"opencode","action":"planDelete","language":"en","home":dir,"ids":["a"]})).unwrap();
+        r.token = operate(&r).unwrap()["token"].as_str().map(String::from);
+        r.action = Operation::Delete;
+        c.execute_batch(r#"UPDATE event SET data='{"sessionID":"a"}' WHERE id='y';"#)
+            .unwrap();
+        assert!(operate(&r).is_err());
+        c.execute_batch(r#"UPDATE event SET data='{"sessionID":"b","changed":1}' WHERE id='y';"#)
+            .unwrap();
+        assert!(operate(&r).is_err());
+        let original = selected(&c, &["a".into()]).unwrap().payload;
+        for permanent in [false, true] {
+            r.permanent = permanent;
+            r.action = Operation::PlanDelete;
+            r.token = operate(&r).unwrap()["token"].as_str().map(String::from);
+            r.action = Operation::Delete;
+            assert_eq!(operate(&r).unwrap()["count"], 2);
+            for table in ["event", "event_sequence"] {
+                for id in ["a", "b", "c"] {
+                    assert_eq!(has(&c, table, "aggregate_id", id).unwrap(), id == "c");
+                }
+            }
+            r.action = Operation::Trash;
+            let items = operate(&r).unwrap()["items"].clone();
+            if permanent {
+                assert_eq!(items, json!([]));
+            } else {
+                r.id = items[0]["id"].as_str().map(String::from);
+                r.action = Operation::Restore;
+                c.execute_batch("INSERT INTO event_sequence VALUES('b',0,'remote')")
+                    .unwrap();
+                assert!(operate(&r).is_err());
+                assert!(!has(&c, "session", "id", "a").unwrap());
+                c.execute_batch("DELETE FROM event_sequence WHERE aggregate_id='b'")
+                    .unwrap();
+                operate(&r).unwrap();
+                assert_eq!(selected(&c, &["a".into()]).unwrap().payload, original);
+            }
+        }
+        drop(c);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn overlapping_families_are_deduplicated_and_cycles_are_rejected() {
         let c = Connection::open_in_memory().unwrap();

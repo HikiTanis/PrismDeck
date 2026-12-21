@@ -1,5 +1,5 @@
 PrismDeck（棱镜台）· 原 AI Conversation Manager
-正式版 3.0.1 · Codex / Antigravity / DSH / OpenCode / Claude Code / Gemini CLI · Windows x64
+正式版 3.0.2 · Codex / Antigravity / DSH / OpenCode / Claude Code / Gemini CLI · Windows x64
 
 【免安装便携版】
 完整解压后运行 Start.cmd 或 conversation-manager-desktop.exe。
@@ -10,8 +10,8 @@ PrismDeck（棱镜台）· 原 AI Conversation Manager
 需要 Windows 10/11 x64、.NET Framework 4.8 与 WebView2。
 安装版可自动引导下载缺失的 WebView2；免安装版需本机已有 WebView2。
 
-【v3.0.1 更新】
-- 按来源刷新对话列表，长对话分段加载。Codex 列表会预热本地索引，批量删除共用一个后台进程。执行前仍独立核验原文件和子代理关系，删除后在后台复查受影响的来源。
+【v3.0.2 更新】
+- 修复 OpenCode 删除核查误拦截本地 event_sequence 的问题。移入回收站可一并恢复事件日志，永久删除会清除对应日志。共享、带同步归属或事件异常的会话仍需在 OpenCode 中处理。
 - 若删除中断，请核对原会话和回收站后再操作。
 
 【主要功能】
@@ -22,7 +22,7 @@ PrismDeck（棱镜台）· 原 AI Conversation Manager
 - 本地 SQLite FTS5 全六源正文搜索（单条上限 200 万字符）与一键 Air-Gap 彻底离线模式。
 
 【升级与操作前提】
-- 从旧版升级后，请确认启动的是 PrismDeck 3.0.1。若旧快捷方式仍打开 2.x，可从开始菜单启动 PrismDeck 或手动运行安装包。请避免两个版本同时写入同一数据目录。
+- 从旧版升级后，请确认启动的是 PrismDeck 3.0.2。若旧快捷方式仍打开 2.x，可从开始菜单启动 PrismDeck 或手动运行安装包。请避免两个版本同时写入同一数据目录。
 - 执行任何备份、导入、归档、删除或恢复前，请先完全退出对应的 AI 客户端。
 - OpenCode 写入仅支持已初始化的 SQLite（opencode.db）；回收站记录暂存于同库 prismdeck_trash_v1 表，如需库外副本请导出 .opencodechat。
 - 在应用中选择「检查更新」可查看最新正式版。为了兼容旧版更新器，下载包沿用 AI-Conversation-Manager 文件名前缀，GitHub 将旧仓库地址重定向至 HikiTanis/PrismDeck。
@@ -37,7 +37,7 @@ https://github.com/HikiTanis/PrismDeck
 -------------------------------------------------------------------------------
 
 PrismDeck (formerly AI Conversation Manager)
-Stable Release 3.0.1 · Codex / Antigravity / DSH / OpenCode / Claude Code / Gemini CLI · Windows x64
+Stable Release 3.0.2 · Codex / Antigravity / DSH / OpenCode / Claude Code / Gemini CLI · Windows x64
 
 [Portable Build]
 Extract the entire folder and run Start.cmd or conversation-manager-desktop.exe.
@@ -48,8 +48,8 @@ Run Setup.exe for per-user bilingual installation (installs independently as Pri
 Requires Windows 10/11 x64, .NET Framework 4.8, and Microsoft Edge WebView2 Runtime.
 The installer can bootstrap missing WebView2; portable builds require WebView2 to be present.
 
-[What's New in v3.0.1]
-- Refresh one source at a time and load long conversations in pages. Codex lists warm a local index. Batch deletion shares one app server, independently verifies files and descendants, then rechecks affected sources in the background.
+[What's New in v3.0.2]
+- Fixed OpenCode deletion checks that blocked local event_sequence records. Trash preserves event logs for restoration. Permanent deletion removes them. Manage shared sessions, sessions with a sync owner, or inconsistent logs in OpenCode.
 - After an interruption, check the original sessions and trash before retrying.
 
 [Features]
@@ -61,7 +61,7 @@ The installer can bootstrap missing WebView2; portable builds require WebView2 t
 
 [Important Notes]
 - Always exit the corresponding AI client before running backup, import, archive, delete, or restore operations.
-- After upgrading, check that PrismDeck 3.0.1 opens. If a shortcut still opens 2.x, use the PrismDeck Start menu entry or run the installer manually. Avoid writing to the same data directory from two versions at once.
+- After upgrading, check that PrismDeck 3.0.2 opens. If a shortcut still opens 2.x, use the PrismDeck Start menu entry or run the installer manually. Avoid writing to the same data directory from two versions at once.
 - Choose Check for updates to find the latest stable release. Downloads use the AI-Conversation-Manager filename prefix for older updaters. GitHub redirects the old repository URLs to HikiTanis/PrismDeck.
 - All backup packages, trash entries, preview caches, and FTS5 indexes are unencrypted. PrismDeck never reads browser cookies, OAuth tokens, or API keys.
 - Full bilingual docs & releases: https://github.com/HikiTanis/PrismDeck
