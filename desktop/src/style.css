@@ -2132,6 +2132,13 @@ dialog::backdrop {
   background: var(--color-overlay);
   backdrop-filter: blur(5px);
 }
+:root.win10 dialog::backdrop,
+:root.win10 .daily-token-scroll thead th {
+  backdrop-filter: none;
+}
+:root.win10 body {
+  background: transparent;
+}
 .operation-dialog {
   width: min(760px, 92vw);
   max-height: 88vh;
@@ -3536,6 +3543,20 @@ dialog::backdrop {
 }
 .taskbar-pill:hover {
   border-color: var(--color-accent-border);
+}
+/* On Win10 the native region already clips the WebView to the pill. */
+:root.win10 .taskbar-stage {
+  padding: 0;
+  overflow: hidden;
+  background: var(--color-canvas);
+}
+:root.win10 .taskbar-pill {
+  height: 100%;
+  overflow: hidden;
+  --lens-shadow: inset 0 -1px 2px #144c7720;
+}
+:root.win10 .taskbar-pill.active {
+  --lens-shadow: inset 9px -3px 14px #20edcd30;
 }
 /* Keep the equalizer static while idle or running tools without output. */
 .tb-eq {

@@ -404,8 +404,8 @@ export function SettingsAndPrivacyView({
             <strong>{t("玻璃渲染档位", "Glass Performance Tier")}</strong>
             <small className="muted">
               {t(
-                "macOS 26+ 调用原生 Clear NSGlassEffectView，Windows 11 调用低色染 Acrylic / Mica；纯净档彻底零模糊。",
-                "Native Clear NSGlassEffectView on macOS 26+ / Acrylic & Mica on Win11; Pure mode disables all blur.",
+                "Windows 10 使用渐变底色和玻璃高光，关闭主窗口背景模糊以改善流畅度。Windows 11 使用 Acrylic / Mica，macOS 26+ 使用原生液态玻璃。",
+                "Windows 10 uses gradients and glass highlights without background blur for smoother scrolling. Windows 11 uses Acrylic or Mica. macOS 26+ uses native Liquid Glass.",
               )}
             </small>
           </div>

@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.0.5] - 2026-12-22（正式版 / Stable）
+
+- Windows 10 主窗口改用渐变底色与玻璃高光，关闭实时背景模糊和额外阴影，以减轻卡顿。水平任务栏组件按胶囊轮廓裁剪，清除多余的边框、关闭按钮和标题文字。Windows 11 保留原有渲染方式。 [发布说明](docs/releases/v3.0.5.md)
+- On Windows 10, the main window uses gradients and glass highlights without live background blur or extra shadows to reduce lag. The horizontal taskbar widget clips to a pill and removes the native frame, close button and caption. Windows 11 keeps its existing rendering. [Release notes](docs/releases/v3.0.5.md)
+
 ## [3.0.4] - 2026-12-21（正式版 / Stable）
 
 - 右键悬浮球或浮窗即可切换样式，两个组件分别记住上次选择。完整浮窗的底色更实，其他小组件更透亮。修复速度读数偶尔停住、停止输出后仍显示旧速度的问题，减少 Windows 任务栏右侧读数被遮挡的情况。 [发布说明](docs/releases/v3.0.4.md)

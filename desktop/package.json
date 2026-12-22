@@ -1,6 +1,6 @@
 {
   "name": "conversation-manager-desktop",
-  "version": "3.0.4",
+  "version": "3.0.5",
   "private": true,
   "license": "SEE LICENSE IN ../LICENSE",
   "type": "module",

@@ -19,6 +19,12 @@ static POPOVER_DRAGGING: AtomicBool = AtomicBool::new(false);
 static DRAG_GENERATION: AtomicU64 = AtomicU64::new(0);
 static ORB_RESTORE_ON_POPOVER_HIDE: AtomicBool = AtomicBool::new(false);
 
+#[cfg(windows)]
+pub fn windows_10() -> bool {
+    static COMPAT: OnceLock<bool> = OnceLock::new();
+    *COMPAT.get_or_init(|| windows_version::OsVersion::current().build < 22000)
+}
+
 pub fn is_popover_dragging() -> bool {
     POPOVER_DRAGGING.load(Ordering::SeqCst)
 }
@@ -271,6 +277,11 @@ pub fn apply_window_material(window: &WebviewWindow, mode: &str, dark: Option<bo
             Some(false) => Some(tauri::Theme::Light),
             None => None,
         });
+        // Win10's legacy Acrylic compositor stalls during resize and scrolling.
+        // Neither the main window nor the popover uses a DWM backdrop there.
+        if windows_10() {
+            return;
+        }
         let _ = clear_acrylic(window);
         let _ = clear_mica(window);
         match mode {
@@ -406,6 +417,29 @@ pub fn update_tray_live_status(app: &AppHandle, live: &LiveSpeedState) {
 }
 
 fn set_visible(window: &WebviewWindow, visible: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    if window.label() == "taskbar" && windows_10() {
+        // Tao's show/hide rebuilds the original top-level WS_CAPTION styles.
+        // Preserve the child frame and avoid taking focus from the active app.
+        use windows_sys::Win32::{
+            Foundation::RECT,
+            Graphics::Gdi::GetWindowRgnBox,
+            UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE},
+        };
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+        // If Explorer isn't ready, do not show an unclipped rectangle on the desktop.
+        if visible && unsafe { GetWindowRgnBox(hwnd.0 as _, &mut RECT::default()) } == 0 {
+            return Err("暂时无法停靠到 Windows 10 水平任务栏，请检查任务栏位置后重试。".into());
+        }
+        unsafe {
+            ShowWindow(
+                hwnd.0 as _,
+                if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
+            )
+        };
+        let _ = window.emit_to(window.label(), "prism://window-visible", visible);
+        return Ok(());
+    }
     if visible {
         window.show()
     } else {
@@ -670,12 +704,14 @@ pub fn ensure_taskbar_window(app: &AppHandle, show: bool, offset_x: i32) -> Resu
         if !show {
             return Ok(false);
         }
+        let compat = windows_10();
         let tb =
             WebviewWindowBuilder::new(app, "taskbar", WebviewUrl::App("index.html#taskbar".into()))
-                .title("PrismDeck Taskbar")
+                .title(if compat { "" } else { "PrismDeck Taskbar" })
                 .inner_size(198.0, 38.0)
                 .decorations(false)
-                .transparent(true)
+                .visible(!compat)
+                .transparent(!compat)
                 .shadow(false)
                 .always_on_top(true)
                 .skip_taskbar(true)
@@ -685,6 +721,9 @@ pub fn ensure_taskbar_window(app: &AppHandle, show: bool, offset_x: i32) -> Resu
 
         apply_toolwindow_style(&tb, true);
         dock_to_windows_taskbar(&tb, offset_x);
+        if compat {
+            set_visible(&tb, true)?;
+        }
         Ok(true)
     }
 }
@@ -737,6 +776,133 @@ fn taskbar_reserves_the_notification_area_even_with_a_positive_offset() {
 }
 
 #[cfg(windows)]
+fn taskbar_dimensions(scale: f64, tray_height: i32, compat: bool) -> (i32, i32) {
+    // On Win10 the HWND itself is the pill. Win11 retains its transparent gutters.
+    let (width, height) = if compat { (194., 32.) } else { (198., 38.) };
+    let height = (height * scale) as i32;
+    ((width * scale).round() as i32, height.min(tray_height))
+}
+
+#[cfg(windows)]
+unsafe fn prepare_win10_pill(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    width: i32,
+    height: i32,
+) -> bool {
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, GetWindowRgnBox, SetWindowRgn},
+        UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, GWL_STYLE, WS_CAPTION,
+            WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_WINDOWEDGE,
+            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
+        },
+    };
+    // SetParent alone doesn't remove the former top-level non-client area.
+    let mut changed = false;
+    for (key, mask) in [
+        (
+            GWL_STYLE,
+            WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+        ),
+        (
+            GWL_EXSTYLE,
+            WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_DLGMODALFRAME,
+        ),
+    ] {
+        let style = GetWindowLongPtrW(hwnd, key);
+        if style & mask as isize != 0 {
+            SetWindowLongPtrW(hwnd, key, style & !(mask as isize));
+            changed = true;
+        }
+    }
+    // A child WebView can lose per-pixel alpha under Win10 Explorer. Clip both
+    // painting and hit testing, updating only on initial dock or size/DPI change.
+    let mut bounds = RECT::default();
+    if GetWindowRgnBox(hwnd, &mut bounds) == 0 || bounds.right != width || bounds.bottom != height {
+        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, height, height);
+        if !region.is_null() && SetWindowRgn(hwnd, region, 1) == 0 {
+            // Windows owns the region only after a successful SetWindowRgn.
+            DeleteObject(region);
+        }
+    }
+    changed
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn win10_pill_removes_native_frame_and_clips_only_the_corners() {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::{
+        Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn, PtInRegion},
+        UI::WindowsAndMessaging::*,
+    };
+    assert_eq!(taskbar_dimensions(1., 40, false), (198, 38));
+    assert_eq!(taskbar_dimensions(1., 30, true), (194, 30));
+    assert_eq!(taskbar_dimensions(1.5, 60, true), (291, 48));
+    unsafe {
+        let class = windows_sys::w!("STATIC");
+        let parent = CreateWindowExW(
+            0,
+            class,
+            null_mut(),
+            WS_POPUP,
+            0,
+            0,
+            600,
+            80,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        );
+        assert!(!parent.is_null());
+        let child = CreateWindowExW(
+            WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_NOACTIVATE,
+            class,
+            null_mut(),
+            WS_CHILD | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+            0,
+            0,
+            198,
+            38,
+            parent,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        );
+        assert!(!child.is_null());
+        let region = CreateRectRgn(0, 0, 0, 0);
+        assert!(!region.is_null());
+        for (i, (w, h)) in [(194, 32), (194, 30), (243, 40), (291, 48)]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(prepare_win10_pill(child, w, h), i == 0);
+            let style = GetWindowLongPtrW(child, GWL_STYLE) as u32;
+            let ex = GetWindowLongPtrW(child, GWL_EXSTYLE) as u32;
+            assert_eq!(
+                style & (WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CHILD),
+                WS_CHILD
+            );
+            assert_eq!(
+                ex & (WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_NOACTIVATE),
+                WS_EX_NOACTIVATE
+            );
+            assert_ne!(GetWindowRgn(child, region), 0);
+            assert_eq!(PtInRegion(region, 0, 0), 0);
+            assert_eq!(PtInRegion(region, w - 1, h - 1), 0);
+            assert_ne!(PtInRegion(region, w - 1, h / 2), 0);
+            assert_eq!(PtInRegion(region, w, h / 2), 0);
+            assert_ne!(PtInRegion(region, w / 2, h - 1), 0);
+            assert_eq!(PtInRegion(region, w / 2, h), 0);
+        }
+        DeleteObject(region);
+        DestroyWindow(parent);
+    }
+}
+
+#[cfg(windows)]
 pub fn dock_to_windows_taskbar(win: &WebviewWindow, offset_x: i32) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -755,8 +921,7 @@ pub fn dock_to_windows_taskbar(win: &WebviewWindow, offset_x: i32) {
     }
     let Ok(hwnd) = win.hwnd() else { return };
     let scale = win.scale_factor().unwrap_or(1.0);
-    let w_px = (198.0 * scale).round() as i32;
-    let h_px = (38.0 * scale) as i32;
+    let compat = windows_10();
 
     unsafe {
         let tray_cls = wide("Shell_TrayWnd");
@@ -786,7 +951,7 @@ pub fn dock_to_windows_taskbar(win: &WebviewWindow, offset_x: i32) {
         }
         let tray_h = tray_rect.bottom - tray_rect.top;
         if tray_h <= 0 || tray_h > tray_rect.right - tray_rect.left { return; }
-        let h_px = h_px.min(tray_h);
+        let (w_px, h_px) = taskbar_dimensions(scale, tray_h, compat);
         let x = taskbar_left(tray_rect.left, anchor_right, w_px, scale, offset_x);
         let y = tray_rect.top + (tray_h - h_px) / 2;
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetParent,SetParent,GetWindowLongPtrW,SetWindowLongPtrW,GWL_STYLE,WS_CHILD,WS_POPUP,HWND_TOP,SWP_FRAMECHANGED};
@@ -797,9 +962,10 @@ pub fn dock_to_windows_taskbar(win: &WebviewWindow, offset_x: i32) {
             SetParent(widget,tray_hwnd);
             if GetParent(widget)!=tray_hwnd {SetWindowLongPtrW(widget,GWL_STYLE,old);}
         }
+        let frame_changed = compat && prepare_win10_pill(widget, w_px, h_px);
         if GetParent(widget)==tray_hwnd {
             let mut current:RECT=std::mem::zeroed();
-            if GetWindowRect(widget,&mut current)!=0 && (current.left,current.top,current.right,current.bottom)==(x,y,x+w_px,y+h_px) {
+            if !frame_changed && GetWindowRect(widget,&mut current)!=0 && (current.left,current.top,current.right,current.bottom)==(x,y,x+w_px,y+h_px) {
                 // Explorer can raise its XAML host without changing our rectangle.
                 use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SWP_NOMOVE, SWP_NOSIZE, SWP_ASYNCWINDOWPOS};
                 let mut sibling = GetWindow(widget, GW_HWNDPREV);
@@ -821,7 +987,7 @@ pub fn dock_to_windows_taskbar(win: &WebviewWindow, offset_x: i32) {
             return;
         }
         let mut current: RECT = std::mem::zeroed();
-        if GetWindowRect(hwnd.0 as _, &mut current) != 0
+        if !frame_changed && GetWindowRect(hwnd.0 as _, &mut current) != 0
             && (current.left, current.top, current.right, current.bottom)
                 == (x, y, x + w_px, y + h_px)
         {
@@ -837,7 +1003,8 @@ pub fn dock_to_windows_taskbar(win: &WebviewWindow, offset_x: i32) {
                 return;
             }
         }
-        SetWindowPos(hwnd.0 as _, HWND_TOPMOST, x, y, w_px, h_px, SWP_NOACTIVATE);
+        let flags = SWP_NOACTIVATE | if frame_changed { SWP_FRAMECHANGED } else { 0 };
+        SetWindowPos(hwnd.0 as _, HWND_TOPMOST, x, y, w_px, h_px, flags);
     }
 }
 

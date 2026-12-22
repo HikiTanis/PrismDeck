@@ -107,7 +107,7 @@
 }
 
 /* Native Tauri transparent outer canvas: ZERO milky wash — 100% OS Acrylic / macOS Clear Liquid Glass! */
-:root.native-glass:not([data-glass="pure"]) {
+:root.native-glass:where(:not(.win10)):not([data-glass="pure"]) {
   --color-canvas-bg: transparent;
 }
 
@@ -189,7 +189,7 @@
     inset 0 1.5px 1px var(--color-glass-rim);
 }
 
-:root.native-glass[data-theme="dark"]:not([data-glass="pure"]) {
+:root.native-glass:where(:not(.win10))[data-theme="dark"]:not([data-glass="pure"]) {
   --color-canvas-bg: transparent;
 }
 
@@ -205,6 +205,14 @@
   --color-surface: rgb(22 28 40 / calc(0.64 * var(--glass-alpha-scale)));
   --color-surface-card: rgb(26 34 48 / calc(0.72 * var(--glass-alpha-scale)));
   --color-surface-solid: rgb(28 36 52 / calc(0.78 * var(--glass-alpha-scale)));
+}
+
+/* Win10 uses the theme's opaque gradient under glass surfaces. Keep menus
+   readable without sampling or blurring the content scrolling beneath them. */
+:root.win10 {
+  --glass-blur-chrome: none;
+  --glass-blur-hud: none;
+  --color-glass-elevated: var(--color-surface-opaque);
 }
 
 /* Pure zero-blur preset (Battery Saver / Accessibility Reduced Transparency) */

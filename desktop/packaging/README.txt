@@ -1,5 +1,5 @@
 PrismDeck（棱镜台）· 原 AI Conversation Manager
-正式版 3.0.4 · Codex / Antigravity / DSH / OpenCode / Claude Code / Gemini CLI · Windows x64
+正式版 3.0.5 · Codex / Antigravity / DSH / OpenCode / Claude Code / Gemini CLI · Windows x64
 
 【免安装便携版】
 完整解压后运行 Start.cmd 或 conversation-manager-desktop.exe。
@@ -10,8 +10,8 @@ PrismDeck（棱镜台）· 原 AI Conversation Manager
 需要 Windows 10/11 x64、.NET Framework 4.8 与 WebView2。
 安装版可自动引导下载缺失的 WebView2；免安装版需本机已有 WebView2。
 
-【v3.0.4 更新】
-- 右键悬浮球或浮窗即可切换样式，两个组件分别记住上次选择。完整浮窗的底色更实，其他小组件更透亮。修复速度读数偶尔停住、停止输出后仍显示旧速度的问题，减少 Windows 任务栏右侧读数被遮挡的情况。
+【v3.0.5 更新】
+- Windows 10 主窗口改用渐变底色与玻璃高光，关闭实时背景模糊和额外阴影，以减轻卡顿。水平任务栏组件按胶囊轮廓裁剪，清除多余的边框、关闭按钮和标题文字。Windows 11 保留原有渲染方式。
 - 悬浮球可选玻璃表盘、横向胶囊或数字方块。浮窗可选完整面板、实时曲线或迷你速览。
 
 【主要功能】
@@ -22,7 +22,7 @@ PrismDeck（棱镜台）· 原 AI Conversation Manager
 - 本地 SQLite FTS5 全六源正文搜索（单条上限 200 万字符）与一键 Air-Gap 彻底离线模式。
 
 【升级与操作前提】
-- 从旧版升级后，请确认启动的是 PrismDeck 3.0.4。若旧快捷方式仍打开 2.x，可从开始菜单启动 PrismDeck 或手动运行安装包。请避免两个版本同时写入同一数据目录。
+- 从旧版升级后，请确认启动的是 PrismDeck 3.0.5。若旧快捷方式仍打开 2.x，可从开始菜单启动 PrismDeck 或手动运行安装包。请避免两个版本同时写入同一数据目录。
 - 执行任何备份、导入、归档、删除或恢复前，请先完全退出对应的 AI 客户端。
 - OpenCode 写入仅支持已初始化的 SQLite（opencode.db）；回收站记录暂存于同库 prismdeck_trash_v1 表，如需库外副本请导出 .opencodechat。
 - 在应用中选择「检查更新」可查看最新正式版。为了兼容旧版更新器，下载包沿用 AI-Conversation-Manager 文件名前缀，GitHub 将旧仓库地址重定向至 HikiTanis/PrismDeck。
@@ -37,7 +37,7 @@ https://github.com/HikiTanis/PrismDeck
 -------------------------------------------------------------------------------
 
 PrismDeck (formerly AI Conversation Manager)
-Stable Release 3.0.4 · Codex / Antigravity / DSH / OpenCode / Claude Code / Gemini CLI · Windows x64
+Stable Release 3.0.5 · Codex / Antigravity / DSH / OpenCode / Claude Code / Gemini CLI · Windows x64
 
 [Portable Build]
 Extract the entire folder and run Start.cmd or conversation-manager-desktop.exe.
@@ -48,8 +48,8 @@ Run Setup.exe for per-user bilingual installation (installs independently as Pri
 Requires Windows 10/11 x64, .NET Framework 4.8, and Microsoft Edge WebView2 Runtime.
 The installer can bootstrap missing WebView2; portable builds require WebView2 to be present.
 
-[What's New in v3.0.4]
-- Right-click the floating orb or popover to switch layouts. Each remembers your choice. The full panel has a denser background for easier reading, while smaller widgets let more light through. Speed readings recover from missed updates and clear stale values after output stops. The Windows taskbar widget leaves more room for the notification area.
+[What's New in v3.0.5]
+- On Windows 10, the main window uses gradients and glass highlights without live background blur or extra shadows to reduce lag. The horizontal taskbar widget clips to a pill and removes the native frame, close button and caption. Windows 11 keeps its existing rendering.
 - Choose a dial, pill or tile for the orb and a full panel, live chart or mini view for the popover.
 
 [Features]
@@ -61,7 +61,7 @@ The installer can bootstrap missing WebView2; portable builds require WebView2 t
 
 [Important Notes]
 - Always exit the corresponding AI client before running backup, import, archive, delete, or restore operations.
-- After upgrading, check that PrismDeck 3.0.4 opens. If a shortcut still opens 2.x, use the PrismDeck Start menu entry or run the installer manually. Avoid writing to the same data directory from two versions at once.
+- After upgrading, check that PrismDeck 3.0.5 opens. If a shortcut still opens 2.x, use the PrismDeck Start menu entry or run the installer manually. Avoid writing to the same data directory from two versions at once.
 - Choose Check for updates to find the latest stable release. Downloads use the AI-Conversation-Manager filename prefix for older updaters. GitHub redirects the old repository URLs to HikiTanis/PrismDeck.
 - All backup packages, trash entries, preview caches, and FTS5 indexes are unencrypted. PrismDeck never reads browser cookies, OAuth tokens, or API keys.
 - Full bilingual docs & releases: https://github.com/HikiTanis/PrismDeck

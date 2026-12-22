@@ -2,15 +2,15 @@
 
 本仓库当前版本采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE)。除第 2 条列明的 Anthropic 及相关主体外，其他使用者可按协议商用、修改和分发。再分发时须保留版权声明、许可声明及第 2 条限制。第三方组件和已发布版本适用各自随附的许可。
 
-> **PrismDeck `v3.0.4` 正式版** 支持在 Windows 上查看六个 AI 编程助手的实时速度、估算 API 等效费用，并按项目管理本机对话。
+> **PrismDeck `v3.0.5` 正式版** 支持在 Windows 上查看六个 AI 编程助手的实时速度、估算 API 等效费用，并按项目管理本机对话。
 
 PrismDeck 在本机统一聚合 **Codex、Google Antigravity、DeepSeek Harness (DSH)、OpenCode、Claude Code、Gemini CLI** 六大 AI 编程助手的实时输出速度、Token 用量与费用估算、订阅额度、全文搜索与安全备份/恢复工作流。所有数据留在本地，**不读取任何登录 Cookie、OAuth Token 或 API Key**，也支持一键彻底离线（Air-Gap）。
 
-[English](README.en.md) · [下载 Windows x64 正式版](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.4) · [v3.0.4 发布说明](docs/releases/v3.0.4.md) · [从旧版升级](docs/UPDATES.md)
+[English](README.en.md) · [下载 Windows x64 正式版](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.5) · [v3.0.5 发布说明](docs/releases/v3.0.5.md) · [从旧版升级](docs/UPDATES.md)
 
 ---
 
-**3.0.4 更新**　右键悬浮球或浮窗即可切换样式，两个组件分别记住上次选择。完整浮窗的底色更实，其他小组件更透亮。修复速度读数偶尔停住、停止输出后仍显示旧速度的问题，减少 Windows 任务栏右侧读数被遮挡的情况。
+**3.0.5 更新**　Windows 10 主窗口改用渐变底色与玻璃高光，关闭实时背景模糊和额外阴影，以减轻卡顿。水平任务栏组件按胶囊轮廓裁剪，清除多余的边框、关闭按钮和标题文字。Windows 11 保留原有渲染方式。
 
 ## 核心亮点
 
@@ -23,7 +23,7 @@ PrismDeck 在本机统一聚合 **Codex、Google Antigravity、DeepSeek Harness 
 
 ---
 
-## 6 大 Harness 支持矩阵（`v3.0.4`）
+## 6 大 Harness 支持矩阵（`v3.0.5`）
 
 | Harness | 实时测速 | 用量历史 & FTS5 搜索 | 对话备份 / 原 ID 导入 | 项目文件整包备份 | 回收站 / 还原 / 彻底清除 | 归档与特殊能力 |
 | --- | :---: | :---: | :---: | :---: | :---: | --- |
@@ -40,12 +40,12 @@ PrismDeck 在本机统一聚合 **Codex、Google Antigravity、DeepSeek Harness 
 
 ## 下载与安装（Windows x64）
 
-首次使用可下载 Windows x64 安装包或便携包。已使用 `v2.1.0` 至 `v2.2.1`、`v3.0.0-beta.x`、`v3.0.0` 至 `v3.0.3` 的用户，可在应用中点击「检查更新」，确认后再下载并重启。[正式版下载](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.4) · [升级说明](docs/UPDATES.md)
+首次使用可下载 Windows x64 安装包或便携包。已使用 `v2.1.0` 至 `v2.2.1`、`v3.0.0-beta.x`、`v3.0.0` 至 `v3.0.4` 的用户，可在应用中点击「检查更新」，确认后再下载并重启。[正式版下载](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.5) · [升级说明](docs/UPDATES.md)
 
 | 文件 | 说明 |
 | --- | --- |
-| `AI-Conversation-Manager-3.0.4-Windows-x64-Setup.exe` | 当前用户安装包，支持中英文安装向导，安装后显示为 **PrismDeck** |
-| `AI-Conversation-Manager-3.0.4-Windows-x64-Portable.zip` | 免安装便携版，完整解压后运行 `Start.cmd` 或 `conversation-manager-desktop.exe`（保留同级 `engine/`） |
+| `AI-Conversation-Manager-3.0.5-Windows-x64-Setup.exe` | 当前用户安装包，支持中英文安装向导，安装后显示为 **PrismDeck** |
+| `AI-Conversation-Manager-3.0.5-Windows-x64-Portable.zip` | 免安装便携版，完整解压后运行 `Start.cmd` 或 `conversation-manager-desktop.exe`（保留同级 `engine/`） |
 | `SHA256SUMS.txt` | 官方 SHA-256 校验和清单 |
 | `update.json` | 正式版更新清单，包含安装包和便携包的下载地址、文件大小与 SHA-256 |
 
@@ -59,7 +59,7 @@ PrismDeck 在本机统一聚合 **Codex、Google Antigravity、DeepSeek Harness 
 - **校验提示**：当前 Windows 可执行文件**未进行 Authenticode 代码签名**，首次运行可能出现 SmartScreen 提示。请在运行前与 `SHA256SUMS.txt` 核对哈希：
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.4-Windows-x64-Portable.zip
+Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.5-Windows-x64-Portable.zip
 ```
 
 ---
@@ -87,7 +87,7 @@ Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.4-Windows-x64-Porta
 | 软件内更新与双仓库校验机制 | [docs/UPDATES.md](docs/UPDATES.md) | [docs/UPDATES.en.md](docs/UPDATES.en.md) |
 | 桌面开发与测试命令 | [desktop/README.md](desktop/README.md) | [desktop/README.en.md](desktop/README.en.md) |
 | 维护者发布清单 | [docs/RELEASING.zh-CN.md](docs/RELEASING.zh-CN.md) | [docs/RELEASING.md](docs/RELEASING.md) |
-| 更新日志与版本说明 | [CHANGELOG.md](CHANGELOG.md) · [v3.0.4](docs/releases/v3.0.4.md) | [CHANGELOG.md](CHANGELOG.md) · [v3.0.4](docs/releases/v3.0.4.md) |
+| 更新日志与版本说明 | [CHANGELOG.md](CHANGELOG.md) · [v3.0.5](docs/releases/v3.0.5.md) | [CHANGELOG.md](CHANGELOG.md) · [v3.0.5](docs/releases/v3.0.5.md) |
 | 社区与安全策略 | [.github/SECURITY.md](.github/SECURITY.md) · [.github/SUPPORT.md](.github/SUPPORT.md) · [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) | [LICENSE](LICENSE) · [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
 
 ---
@@ -101,4 +101,4 @@ Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.4-Windows-x64-Porta
 .\scripts\package.ps1 -SkipUiTests
 ```
 
-打包产物与校验和输出至 `release/v3.0.4/`。日常快速开发与分模块测试命令见 [桌面开发说明](desktop/README.md)。
+打包产物与校验和输出至 `release/v3.0.5/`。日常快速开发与分模块测试命令见 [桌面开发说明](desktop/README.md)。

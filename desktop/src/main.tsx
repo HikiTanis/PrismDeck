@@ -2,6 +2,10 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
 
+if ("__PRISM_WIN10__" in window) {
+  document.documentElement.classList.add("win10");
+}
+
 async function loadWindow() {
   switch (window.location.hash) {
     case "#orb":

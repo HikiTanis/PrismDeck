@@ -1683,7 +1683,30 @@ fn main() {
         popover_pinned: AtomicBool::new(initial_settings.popover_pinned),
     };
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    let context = tauri::generate_context!();
+    #[cfg(windows)]
+    let (builder, context) = if window_shell::windows_10() {
+        // Select the opaque WebView2 surface before Tauri creates the main HWND.
+        let mut context = context;
+        if let Some(main) = context
+            .config_mut()
+            .app
+            .windows
+            .iter_mut()
+            .find(|w| w.label == "main")
+        {
+            main.transparent = false;
+            main.shadow = false;
+        }
+        (
+            builder.append_invoke_initialization_script(";window.__PRISM_WIN10__ = true;"),
+            context,
+        )
+    } else {
+        (builder, context)
+    };
+    builder
         .manage(runtime)
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
@@ -1778,7 +1801,7 @@ fn main() {
             updater::check_update,
             updater::install_update
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("Unable to start PrismDeck");
 }
 

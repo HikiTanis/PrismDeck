@@ -2,15 +2,15 @@
 
 The current source tree uses [MITNC-1.0 (MIT + NO CLAUDE)](LICENSE). Commercial use, modification and redistribution are permitted under its terms for everyone except Anthropic and the other parties defined in Section 2. Redistributors must retain the copyright notice, permission notice and Section 2 restrictions. Third-party components and earlier releases retain their respective licenses.
 
-> **PrismDeck `v3.0.4` for Windows** tracks live output speed, estimates API-equivalent costs and organizes local conversations by project across six AI coding tools.
+> **PrismDeck `v3.0.5` for Windows** tracks live output speed, estimates API-equivalent costs and organizes local conversations by project across six AI coding tools.
 
 PrismDeck brings together **Codex, Google Antigravity, DeepSeek Harness (DSH), OpenCode, Claude Code, and Gemini CLI** in one local desktop workspace: real-time output speed, token & cost analytics, zero-credential quota tracking, full-text search, and safe backup/restore/trash workflows. Everything stays on your machine — PrismDeck **never reads browser cookies, OAuth tokens, or API keys**, and offers one-click **Air-Gap Offline Mode**.
 
-[简体中文](README.md) · [Download stable for Windows x64](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.4) · [v3.0.4 release notes](docs/releases/v3.0.4.md) · [Upgrade instructions](docs/UPDATES.en.md)
+[简体中文](README.md) · [Download stable for Windows x64](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.5) · [v3.0.5 release notes](docs/releases/v3.0.5.md) · [Upgrade instructions](docs/UPDATES.en.md)
 
 ---
 
-**New in 3.0.4**  Right-click the floating orb or popover to switch layouts. Each remembers your choice. The full panel has a denser background for easier reading, while smaller widgets let more light through. Speed readings recover from missed updates and clear stale values after output stops. The Windows taskbar widget leaves more room for the notification area.
+**New in 3.0.5**  On Windows 10, the main window uses gradients and glass highlights without live background blur or extra shadows to reduce lag. The horizontal taskbar widget clips to a pill and removes the native frame, close button and caption. Windows 11 keeps its existing rendering.
 
 ## Highlights
 
@@ -23,7 +23,7 @@ PrismDeck brings together **Codex, Google Antigravity, DeepSeek Harness (DSH), O
 
 ---
 
-## 6-Harness Support Matrix (`v3.0.4`)
+## 6-Harness Support Matrix (`v3.0.5`)
 
 | Harness | Live Speed | Usage History & FTS5 | Chat Backup / Original-ID Import | Full Project + Files Backup | Trash / Restore / Purge | Archive & Key Capabilities |
 | --- | :---: | :---: | :---: | :---: | :---: | --- |
@@ -40,12 +40,12 @@ PrismDeck brings together **Codex, Google Antigravity, DeepSeek Harness (DSH), O
 
 ## Download & Install (Windows x64)
 
-Choose the Windows x64 installer or portable ZIP. On `v2.1.0` through `v2.2.1`, `v3.0.0-beta.x`, `v3.0.0` through `v3.0.3`, use **Check for updates** and confirm the download and restart. [Stable release](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.4) · [Upgrade instructions](docs/UPDATES.en.md)
+Choose the Windows x64 installer or portable ZIP. On `v2.1.0` through `v2.2.1`, `v3.0.0-beta.x`, `v3.0.0` through `v3.0.4`, use **Check for updates** and confirm the download and restart. [Stable release](https://github.com/HikiTanis/PrismDeck/releases/tag/v3.0.5) · [Upgrade instructions](docs/UPDATES.en.md)
 
 | Asset | Description |
 | --- | --- |
-| `AI-Conversation-Manager-3.0.4-Windows-x64-Setup.exe` | Per-user NSIS installer with Chinese and English setup screens. The app appears as **PrismDeck**. |
-| `AI-Conversation-Manager-3.0.4-Windows-x64-Portable.zip` | Portable build — extract the entire folder and run `Start.cmd` or `conversation-manager-desktop.exe` (keep `engine/` alongside it) |
+| `AI-Conversation-Manager-3.0.5-Windows-x64-Setup.exe` | Per-user NSIS installer with Chinese and English setup screens. The app appears as **PrismDeck**. |
+| `AI-Conversation-Manager-3.0.5-Windows-x64-Portable.zip` | Portable build — extract the entire folder and run `Start.cmd` or `conversation-manager-desktop.exe` (keep `engine/` alongside it) |
 | `SHA256SUMS.txt` | Official SHA-256 checksums |
 | `update.json` | Stable update manifest with download URLs, byte sizes and SHA-256 digests for both packages |
 
@@ -59,7 +59,7 @@ Choose the Windows x64 installer or portable ZIP. On `v2.1.0` through `v2.2.1`, 
 - **Checksum verification**: Windows executables are currently **not Authenticode-signed**, so Windows SmartScreen may warn on first launch. Verify downloads against `SHA256SUMS.txt` before running:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.4-Windows-x64-Portable.zip
+Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.5-Windows-x64-Portable.zip
 ```
 
 ---
@@ -87,7 +87,7 @@ Get-FileHash -Algorithm SHA256 .\AI-Conversation-Manager-3.0.4-Windows-x64-Porta
 | In-App Updater & Verification | [docs/UPDATES.en.md](docs/UPDATES.en.md) | [docs/UPDATES.md](docs/UPDATES.md) |
 | Desktop Development & Tests | [desktop/README.en.md](desktop/README.en.md) | [desktop/README.md](desktop/README.md) |
 | Maintainer Release Checklist | [docs/RELEASING.md](docs/RELEASING.md) | [docs/RELEASING.zh-CN.md](docs/RELEASING.zh-CN.md) |
-| Changelog & Release Notes | [CHANGELOG.md](CHANGELOG.md) · [v3.0.4](docs/releases/v3.0.4.md) | [CHANGELOG.md](CHANGELOG.md) · [v3.0.4](docs/releases/v3.0.4.md) |
+| Changelog & Release Notes | [CHANGELOG.md](CHANGELOG.md) · [v3.0.5](docs/releases/v3.0.5.md) | [CHANGELOG.md](CHANGELOG.md) · [v3.0.5](docs/releases/v3.0.5.md) |
 | Security, Support & Contributing | [.github/SECURITY.md](.github/SECURITY.md) · [.github/SUPPORT.md](.github/SUPPORT.md) · [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) | [LICENSE](LICENSE) · [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) |
 
 ---
@@ -101,4 +101,4 @@ Building and testing the packages requires Windows x64, Node.js 24 (x64 with Zst
 .\scripts\package.ps1 -SkipUiTests
 ```
 
-Verified release artifacts are written to `release/v3.0.4/`. See [desktop/README.en.md](desktop/README.en.md) for daily development and targeted test commands.
+Verified release artifacts are written to `release/v3.0.5/`. See [desktop/README.en.md](desktop/README.en.md) for daily development and targeted test commands.

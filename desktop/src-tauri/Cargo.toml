@@ -1,6 +1,6 @@
 [package]
 name = "conversation-manager-desktop"
-version = "3.0.4"
+version = "3.0.5"
 description = "PrismDeck (formerly AI Conversation Manager) - Live AI Agent Cockpit and Local Conversation Vault"
 authors = ["HikiTanis"]
 license-file = "../../LICENSE"
@@ -29,4 +29,5 @@ ruzstd = "0.8"
 notify = "8"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-version = "0.1.7"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
